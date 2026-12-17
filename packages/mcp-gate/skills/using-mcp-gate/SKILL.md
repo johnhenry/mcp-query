@@ -59,7 +59,7 @@ Important details:
 If your client declared the skills extension, `skills/list` aggregates skills from every
 upstream plus the gate's own (`skill://mcp-gate/...`). Skill files are served byte for byte and
 are never redacted. The operator can hide or approve whole skills, so a skill missing from the
-list may be policy, not absence.
+list may be policy, not absence. A hidden skill fetched by URI looks like an unknown one (`-32602`).
 
 ## Multi-tenant gates
 

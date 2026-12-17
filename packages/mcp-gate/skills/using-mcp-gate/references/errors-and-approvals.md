@@ -14,8 +14,14 @@ All messages below were produced by running a gate against mock upstreams.
 | -32602 | `circuit open for "<up>::"` | The upstream's circuit breaker is open | Not until the cooldown passes |
 
 Other operation kinds are refused with the same `-32003`, naming the kind: `denied: prompt up.greet`
-(`prompts/get`) and `denied: read up.mem://doc` (`resources/read`). A refused skill is refused too,
-and a denied skill is simply absent from `skills/list`.
+(`prompts/get`) and `denied: read up.mem://doc` (`resources/read`). Skills differ:
+
+- A skill the operator denied (or left out of an allow list) is absent from `skills/list`. Asking
+  for it by URI fails with `-32602` `unknown skill <uri>` (a file read: `unknown resource <uri>`),
+  exactly like a skill that does not exist. Do not retry or guess other URIs.
+- A skill the operator routed to approval is listed. Fetching it is held like a tool call, and a
+  refusal reads `-32003 denied: skill up.skill://deploy/SKILL.md not approved (<reason>)`, or
+  `... requires approval but no approver is configured`.
 
 ## Approval holds
 
@@ -37,7 +43,7 @@ approval handler answers. From your side this is just a slow call.
 
 ## Redaction
 
-The operator's `redact` rules rewrite matches in tool results, prompt results and task content
+The operator's `redact` rules rewrite matches in tool results, resource reads, prompt results and task content
 before you see them, replacing each match with the rule's replacement (default `[REDACTED]`).
 Skill files are never rewritten. If a value you need is replaced, say so; do not try to
 reconstruct it.

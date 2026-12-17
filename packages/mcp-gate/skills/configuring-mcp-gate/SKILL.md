@@ -57,7 +57,7 @@ Traps (all verified against the implementation):
 - `approval.discovery: "hidden"` hides approval-gated tools from listings only. They remain callable
   by name (and still need approval). Use `deny` or `allow` to actually forbid.
 - A function policy `(req) => "allow" | "deny" | "approve"` sees every operation kind (`call`,
-  `read`, `prompt`, `skill`, `list`, `task`, `extension`). Return `"allow"` for kinds you do not mean
+  `read`, `query`, `prompt`, `skill`, `list`, `task`, `event`, `extension`). Return `"allow"` for kinds you do not mean
   to judge, or you will break listings.
 
 ## Upstream specs
@@ -71,11 +71,12 @@ Traps (all verified against the implementation):
 The key you choose is the namespace agents see. Pick short, stable names; renaming one changes
 every tool id and every policy glob.
 
-The name `mcp-gate` is reserved for the gate's own skills (see below).
+The name `mcp-gate` is what the gate's own skills use (see below). Avoid it for your own upstream
+unless you mean to replace them.
 
 ## Redaction
 
-`redact` rules rewrite matches in tool, prompt and task results (default replacement
+`redact` rules rewrite matches in tool, resource, prompt and task results (default replacement
 `[REDACTED]`). They never touch skills, resource listings or tool names: skill digests would break.
 `g` is always added to the flags. Test patterns against real output; a pattern that is too broad
 hides useful data, and one that is too narrow leaks.
@@ -94,7 +95,7 @@ builtinSkills: true                            // opt in
 policy: { skills: { deny: ["mcp-gate.*"] } }   // ...and hide them from some callers by policy
 ```
 
-An upstream you name `mcp-gate` replaces the built-in one.
+An upstream you name `mcp-gate` wins: no built-in is added and yours is served as configured.
 
 ## Checking your work
 
