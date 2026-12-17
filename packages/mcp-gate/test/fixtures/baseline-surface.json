@@ -1,0 +1,84 @@
+{
+  "tools": [
+    {
+      "name": "up.read_x",
+      "description": "the read_x tool",
+      "inputSchema": {
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "up.rm_x",
+      "description": "the rm_x tool",
+      "inputSchema": {
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": true
+      }
+    },
+    {
+      "name": "up.write_x",
+      "description": "the write_x tool",
+      "inputSchema": {
+        "type": "object"
+      },
+      "_meta": {
+        "requiresApproval": true
+      }
+    }
+  ],
+  "resources": [
+    {
+      "name": "doc",
+      "uri": "mem://doc"
+    }
+  ],
+  "prompts": [
+    {
+      "name": "up.greet",
+      "description": "say hi"
+    }
+  ],
+  "resourceTemplates": [],
+  "capabilities": {
+    "prompts": {
+      "listChanged": true
+    },
+    "resources": {
+      "listChanged": true
+    },
+    "tools": {
+      "listChanged": true
+    }
+  },
+  "calls": {
+    "read_x": {
+      "content": [
+        {
+          "type": "text",
+          "text": "mail [EMAIL] ok"
+        }
+      ]
+    },
+    "write_x": {
+      "error": -32003,
+      "message": "denied: call up.write_x not approved (denied by approval handler)"
+    },
+    "rm_x": {
+      "error": -32003,
+      "message": "denied: call up.rm_x"
+    },
+    "secret_op": {
+      "error": -32003,
+      "message": "denied: call up.secret_op"
+    },
+    "nope": {
+      "error": -32603,
+      "message": "No connected server offers \"up.nope\"."
+    }
+  }
+}

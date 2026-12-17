@@ -9,6 +9,7 @@ import { policyListAnnotator, policyListFilter, policySkillFilter, type GateConf
 import { buildGateClient } from "./client.js";
 import { resolveUpstream } from "./upstream.js";
 import { validateGateUpstream } from "./validate.js";
+import { BUILTIN_SKILLS_SERVER, builtinSkillsUpstream } from "./skills.js";
 import type { MCPClient } from "@johnhenry/mcp-query";
 
 export type { ApprovalConfig, ApprovalRequest, GateConfig, GatePolicy, GatePolicyRules, AnswerPolicy, AnswerPolicyRules, PolicyOptions, PolicyScope, PolicyRule, PolicyDecision, GateUpstream, StdioUpstreamSpec, HttpUpstreamSpec, SecretRef, UpstreamAuth, ClientCredentialsAuth, EnterpriseAuth } from "./config.js";
@@ -50,7 +51,11 @@ export interface Gate {
 
 /** Build (and connect) a gate from config. Connect `gate.server` to a transport to serve. */
 export async function createGate(config: GateConfig): Promise<Gate> {
-  const parts = await buildGateClient(config, resolveUpstream);
+  // Opt-in: the gate's own skills ride along as one more upstream (see ./skills.ts), unless the name is taken.
+  const builtin =
+    config.builtinSkills === true && !Object.hasOwn(config.upstreams ?? {}, BUILTIN_SKILLS_SERVER) ? await builtinSkillsUpstream() : undefined;
+  const skillsOnly = builtin ? { peer: BUILTIN_SKILLS_SERVER, live: true } : undefined;
+  const parts = await buildGateClient(builtin ? { ...config, upstreams: { ...config.upstreams, [BUILTIN_SKILLS_SERVER]: builtin } } : config, resolveUpstream, skillsOnly ? { skillsOnly } : {});
   const { client } = parts;
 
   const gatewayOptions = {
@@ -91,6 +96,7 @@ export async function createGate(config: GateConfig): Promise<Gate> {
   };
   const removeUpstream = async (name: string) => {
     await client.removeServer(name); // no-op if `name` doesn't exist
+    if (skillsOnly && name === skillsOnly.peer) skillsOnly.live = false; // the built-in is gone; a later upstream of that name is the operator's
     parts.dropServer(name);
     // Unlike addServer, removeServer doesn't fire capability-changed itself — push explicitly.
     await Promise.all([server.sendToolListChanged(), server.sendResourceListChanged(), server.sendPromptListChanged()].map((p) => p.catch(() => {})));

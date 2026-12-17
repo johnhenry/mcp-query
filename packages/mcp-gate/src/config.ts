@@ -248,6 +248,15 @@ export interface GateConfig {
   /** Namespace re-exposed tools/prompts as `server.tool`. Default true. */
   namespace?: boolean;
   /**
+   * Serve the gate's own skills (short guides on using a governed endpoint, published through
+   * `io.modelcontextprotocol/skills`) as a built-in upstream named `mcp-gate`: `skill://mcp-gate/<skill>/SKILL.md`.
+   * They pass through the same `policy.skills` rules and audit as any upstream's skills (hide them with
+   * `skills: { deny: ["mcp-gate.*"] }`). Opt-in, default false: a gate adds no upstream and advertises no skills
+   * unless you ask. An upstream you name `mcp-gate` takes precedence and no built-in is added. Node `createGate`
+   * only (library mode never adds it). Needs SDK 2.4.0 or newer; on an older SDK the gate starts without them and logs one line.
+   */
+  builtinSkills?: boolean;
+  /**
    * Audit sink for every op (read/call/query), including denials. Default: one line to
    * stderr. The only persistence hook gate has — everything else in gate is in-memory —
    * so a real deployment typically wires this straight into a DB table.

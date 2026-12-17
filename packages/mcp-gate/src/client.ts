@@ -36,7 +36,7 @@ export interface GateClientParts {
 }
 
 /** Assemble and connect the governed client. `resolve` turns each upstream into a ConnectionConfig. */
-export async function buildGateClient(config: GateConfig, resolve: (u: GateUpstream) => ConnectionConfig): Promise<GateClientParts> {
+export async function buildGateClient(config: GateConfig, resolve: (u: GateUpstream) => ConnectionConfig, opts: { skillsOnly?: { peer: string; live: boolean } } = {}): Promise<GateClientParts> {
   validateGateConfig(config); // fail loudly on typo'd keys / malformed upstreams before anything connects
 
   const partitionFrom = config.partitionFrom ?? ((meta: Record<string, unknown> | undefined) => meta?.partition as string | undefined);
@@ -50,6 +50,17 @@ export async function buildGateClient(config: GateConfig, resolve: (u: GateUpstr
 
   // Order is the onion (outermost first): resolve tenant, deny early, protect, then redact the result.
   const interceptors: RequestInterceptor[] = [populatePartition];
+  // `skillsOnly`: an upstream that exists to publish skills (the gate's own). Its skill files are also resources, and the
+  // skills extension registers a resource template; a consumer that never asked for skills must not see either, so keep
+  // both out of the catalog views. Skills themselves are listed and read through skills/list, not these catalogs.
+  // `live` goes false when the built-in is removed at runtime, so an operator upstream later added under the same name is not hidden.
+  if (opts.skillsOnly) {
+    const only = opts.skillsOnly;
+    interceptors.push(async (op, next) => {
+      const result = await next(op);
+      return only.live && op.kind === "list" && op.peer === only.peer && (op.target === "resources" || op.target === "resourceTemplates") && Array.isArray(result) ? [] : result;
+    });
+  }
   // Approval is resolved inside authorize()'s own slot (an "approve" verdict calls onApprove),
   // i.e. after allow/deny and before circuit-break/rate-limit/redact: a denied call never
   // reaches a human, and a human wait doesn't hold a rate-limit slot or feed the breaker.

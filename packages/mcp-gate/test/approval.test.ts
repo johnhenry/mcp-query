@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { Client } from "@modelcontextprotocol/client";
+import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { MockMCPServer } from "@johnhenry/mcp-query/testing";
 import { InteractionBroker } from "@johnhenry/mcp-query";
 import { createGate, type GateConfig } from "../src/index.js";
