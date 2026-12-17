@@ -265,12 +265,13 @@ function validateRedact(redact: unknown): void {
  */
 export function validateGateConfig(config: unknown): asserts config is GateConfig {
   if (!isRecord(config)) fail(`expected a GateConfig object (got ${typeOf(config)})`);
-  checkKeys(config, ["upstreams", "policy", "approval", "redact", "rateLimit", "circuitBreaker", "namespace", "audit", "clientInfo", "partitionFrom", "inboundAuth", "interactions", "interactionTimeoutMs", "urlElicitation", "answerPolicy", "extensions", "card", "experimental"], "GateConfig");
+  checkKeys(config, ["upstreams", "policy", "approval", "redact", "rateLimit", "circuitBreaker", "namespace", "builtinSkills", "audit", "clientInfo", "partitionFrom", "inboundAuth", "interactions", "interactionTimeoutMs", "urlElicitation", "answerPolicy", "extensions", "card", "experimental"], "GateConfig");
 
   if (config.upstreams === undefined) fail(`missing required key "upstreams"`);
   if (!isRecord(config.upstreams)) fail(`"upstreams" must be an object of name → upstream (got ${typeOf(config.upstreams)})`);
   for (const [name, up] of Object.entries(config.upstreams)) validateGateUpstream(name, up);
 
+  checkType(config, "builtinSkills", "a boolean", aBoolean, "GateConfig");
   if (config.policy !== undefined) validatePolicy(config.policy);
   if (config.approval !== undefined) validateApproval(config.approval);
   if (isRecord(config.policy) && config.policy.approve !== undefined && (config.policy.approve as unknown[]).length > 0 && config.approval === undefined) {

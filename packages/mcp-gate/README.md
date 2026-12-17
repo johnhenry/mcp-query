@@ -119,6 +119,7 @@ export default config;
 | `extensions` | `{ allow?, deny?, passthrough?, tasksSecret?, taskResolveMs? }` | tasks, skills, MCP Apps allowed; no pass-through | Which MCP extensions the gate offers and forwards — see [Extensions](#extensions). |
 | `card` | `{ url, name, version, description?, title?, websiteUrl?, supportedProtocolVersions?, listUpstreams? }` | none | Server Card for the gate's own endpoint — see [Server Card](#server-card-sep-2127). |
 | `policy.skills` | `{ allow?, deny?, approve? }` | none (skills allowed) | Whole-skill globs on `server.<skill-path>` — see [Skills](#skills). |
+| `builtinSkills` | `boolean` | `false` | Serve the gate's own skills (how to use and configure a gate) as an upstream named `mcp-gate` — see [The gate's own skills](#the-gates-own-skills). |
 
 `HttpUpstreamSpec.getToken?: () => string | undefined | Promise<string | undefined>` resolves
 a bearer token fresh before every request (the SDK's own `AuthProvider.token()` hook — no
@@ -480,6 +481,18 @@ control is whole skills: `policy.skills` globs match `server.<skill-path>` (`git
 `allow` (if set) must match, then `approve` holds the skill for a human at `get` and at file reads. A denied skill is hidden from
 `skills/list`. Function policies see `kind: "skill"` with `method` `skills/list`, `skills/get` or `skills/read` (and `args.skill`, the
 skill's URI, on file reads). List, get and file reads are audited.
+
+#### The gate's own skills
+
+Set `builtinSkills: true` and the gate publishes two skills about itself through the same extension: `using-mcp-gate`
+(for an agent connected to a gate: qualified names, reading denials and approval holds, what not to retry) and
+`configuring-mcp-gate` (for whoever writes the config). They are plain files in the package's `skills/` directory,
+served by a built-in upstream named `mcp-gate` (`skill://mcp-gate/<skill>/SKILL.md`), so they go through `policy.skills`
+and the audit sink like any upstream's skills (`policy: { skills: { deny: ["mcp-gate.*"] } }` hides them). Off by default:
+a gate adds no upstream and advertises no skills unless asked. Tools, prompts, resources and resource templates are unchanged
+(the built-in upstream's resource catalogs are kept out of the aggregate), an upstream you name `mcp-gate` takes precedence,
+and library mode (`createGateClient`) never adds it. If the skills directory cannot be read, the gate starts without them and
+logs one line.
 
 ### MCP Apps (UI)
 
