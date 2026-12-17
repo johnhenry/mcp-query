@@ -10,9 +10,14 @@ import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { MCPClient, type CallAuditEntry } from "@johnhenry/mcp-query";
 import { MockMCPServer } from "@johnhenry/mcp-query/testing";
 import { createGate, validateGateConfig, type GateConfig } from "../src/index.js";
+import { builtinSkillsSupported } from "../src/skills.js";
 import { captureSurface } from "./builtin-skills.baseline.js";
 
 vi.setConfig({ testTimeout: 60_000 });
+
+// The skills extension ships from SDK 2.4.0; the floor CI leg installs 2.0.0, where these tests cannot run.
+const SUPPORTED = await builtinSkillsSupported();
+const needsSkillsSdk = describe.skipIf(!SUPPORTED);
 
 const SKILLS = "io.modelcontextprotocol/skills";
 const SKILLS_DIR = fileURLToPath(new URL("../skills/", import.meta.url));
@@ -75,7 +80,7 @@ describe("built-in skills: tools stay identical", () => {
   });
 });
 
-describe("built-in skills at the gate", () => {
+needsSkillsSdk("built-in skills at the gate (needs SDK >= 2.4.0)", () => {
   it("skills/list returns the built-in skills, namespaced under mcp-gate", async () => {
     const { consumer } = await rig();
     const skills = await consumer.listSkills("gw");
@@ -179,5 +184,26 @@ describe("built-in skills at the gate", () => {
   it("builtinSkills must be a boolean", () => {
     expect(() => validateGateConfig({ upstreams: {}, builtinSkills: "yes" })).toThrow(/builtinSkills/);
     expect(() => validateGateConfig({ upstreams: {}, builtinSkills: false })).not.toThrow();
+  });
+});
+
+// Runs on every SDK: with the skills extension the built-in upstream appears; without it the gate starts anyway,
+// adds nothing and says so in one line.
+describe("builtinSkills on any SDK", () => {
+  it("serves them when the SDK has the skills extension, else starts without them and warns once", async () => {
+    const warn = vi.spyOn(console, "error").mockImplementation(() => {});
+    const gate = await createGate({ audit: () => {}, upstreams: {}, builtinSkills: true });
+    closers.push(() => gate.close());
+    const names = gate.client.connections().map((c) => c.name);
+    const lines = warn.mock.calls.map((c) => String(c[0])).filter((l) => l.includes("built-in skills"));
+    warn.mockRestore();
+    if (SUPPORTED) {
+      expect(names).toEqual(["mcp-gate"]);
+      expect(lines).toEqual([]);
+    } else {
+      expect(names).toEqual([]);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatch(/>= 2\.4\.0/);
+    }
   });
 });

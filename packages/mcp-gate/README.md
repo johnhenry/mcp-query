@@ -491,8 +491,9 @@ served by a built-in upstream named `mcp-gate` (`skill://mcp-gate/<skill>/SKILL.
 and the audit sink like any upstream's skills (`policy: { skills: { deny: ["mcp-gate.*"] } }` hides them). Off by default:
 a gate adds no upstream and advertises no skills unless asked. Tools, prompts, resources and resource templates are unchanged
 (the built-in upstream's resource catalogs are kept out of the aggregate), an upstream you name `mcp-gate` takes precedence,
-and library mode (`createGateClient`) never adds it. If the skills directory cannot be read, the gate starts without them and
-logs one line.
+and library mode (`createGateClient`) never adds it. Skills need `@modelcontextprotocol/client` and `/server` **2.4.0 or newer**; the
+rest of the gate still works on 2.0.0 (the declared range stays `^2.0.0`). On an older SDK, or if the skills directory cannot be
+read, a gate with `builtinSkills: true` starts without them and logs one line.
 
 ### MCP Apps (UI)
 

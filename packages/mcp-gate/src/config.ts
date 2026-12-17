@@ -253,7 +253,7 @@ export interface GateConfig {
    * They pass through the same `policy.skills` rules and audit as any upstream's skills (hide them with
    * `skills: { deny: ["mcp-gate.*"] }`). Opt-in, default false: a gate adds no upstream and advertises no skills
    * unless you ask. An upstream you name `mcp-gate` takes precedence and no built-in is added. Node `createGate`
-   * only (library mode never adds it).
+   * only (library mode never adds it). Needs SDK 2.4.0 or newer; on an older SDK the gate starts without them and logs one line.
    */
   builtinSkills?: boolean;
   /**
