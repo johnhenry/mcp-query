@@ -51,7 +51,7 @@
     }
   },
   "devDependencies": {
-    "@johnhenry/mcp-gate": "^0.9.0",
+    "@johnhenry/mcp-gate": "^0.10.0",
     "@johnhenry/mcp-query": "^0.8.0",
     "@modelcontextprotocol/client": "^2.0.0",
     "@modelcontextprotocol/server": "^2.0.0",
