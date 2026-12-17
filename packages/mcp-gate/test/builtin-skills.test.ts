@@ -156,6 +156,19 @@ describe("built-in skills at the gate", () => {
     expect(gate.client.listTools("mcp-gate").map((t) => t.name)).toEqual(["t"]);
   });
 
+  it("an operator upstream swapped in for the built-in at runtime keeps its resources", async () => {
+    const gate = await createGate({ audit: () => {}, upstreams: {}, builtinSkills: true });
+    closers.push(() => gate.close());
+    const mock = new MockMCPServer({ resources: [{ uri: "mem://doc", name: "doc", text: "hello" }] } as never);
+    await gate.updateUpstream("mcp-gate", { transport: mock.transport });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await gate.server.connect(st);
+    const c = new Client({ name: "c", version: "1" }, { capabilities: {} });
+    await c.connect(ct);
+    closers.push(() => c.close());
+    expect((await c.listResources()).resources.map((r) => r.uri)).toEqual(["mem://doc"]);
+  });
+
   it("sits beside an upstream's own skills without disturbing them", async () => {
     const up = new MockMCPServer({ skills: [{ name: "deploy", description: "Deploy" }] });
     const { consumer } = await rig({}, { up: { transport: up.transport } });
