@@ -562,7 +562,8 @@ limit. Limits (all under `codeMode.limits`): 30 s wall clock, 5 s of the program
 ...) and the gate keeps serving.
 
 **Install.** `quickjs-emscripten` is an optional peer: `npm install quickjs-emscripten`. The base gate never loads it; with `codeMode` on and the
-package missing, `createGate` fails at startup saying so. Node `createGate` only (library mode and the browser entry refuse or never include it), and do
+package missing, `createGate` fails at startup saying so. It also needs Node 26: the permission model only denies the network and DNS from Node 25, so
+`createGate` runs a one-off self-test under the sandbox's flags and refuses to start code mode on a Node that leaves any of them open. Node `createGate` only (library mode and the browser entry refuse or never include it), and do
 not bundle the gate, since the sandbox's child script must be a file on disk.
 
 **What it does not protect against.** A model can still misuse the tools policy allows (code mode makes a misuse faster, not newly possible: use `approve`,
