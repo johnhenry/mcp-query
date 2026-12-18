@@ -8,7 +8,7 @@ export type { ListFilterOptions, ListItemKind } from "./listFilter.js";
 export { createGateway, createGatewayHandler, GatewayUpstreamCapabilityError, interactionModeFor } from "./gateway.js";
 export { UI_EXT, KNOWN_EXTENSIONS, SERVER_META_KEY, TaskIds, TaskNotFoundError, toGatewaySkill, extensionAllowed, advertisedExtensions } from "./gatewayExtensions.js";
 export type { GatewayExtensions, TaskRef } from "./gatewayExtensions.js";
-export type { GatewayOptions, GatewayHandlerOptions, InteractionMode, GatewayInteractions, AnswerGuard, AnswerGuardRequest, AnswerGuardResult, InputRequestGuard, InputRequestGuardRequest } from "./gateway.js";
+export type { GatewayOptions, GatewayLocalTools, GatewayLocalToolContext, GatewayHandlerOptions, InteractionMode, GatewayInteractions, AnswerGuard, AnswerGuardRequest, AnswerGuardResult, InputRequestGuard, InputRequestGuardRequest } from "./gateway.js";
 export { InteractionRelay, isInteractionRelay, invalidRequestState } from "./interactionRelay.js";
 export type { InteractionRelayOptions, RelayIdentity, RelayExpect, RelayAsk, RelayStep, RelayBegin } from "./interactionRelay.js";
 export { applyInboundAuth, INBOUND_AUTH_META_KEYS } from "./inboundAuth.js";

@@ -7,6 +7,7 @@ export type {
   QueryToolOpts,
   RequestTimeoutOpts,
   CallContext,
+  CallRunInfo,
   CallAuditEntry,
   TaskCallOpts,
   TaskHandle,

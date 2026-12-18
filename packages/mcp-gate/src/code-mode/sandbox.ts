@@ -1,0 +1,221 @@
+// The parent side of the code-mode sandbox: starts one locked-down child process per run, hands it the program, answers
+// its tool calls through `onCall`, and enforces the limits that need a clock (wall time) or a body count (calls) from
+// OUTSIDE the child, so a program that defeats an in-engine limit still gets killed.
+//
+// Layers, outermost first:
+//  1. A child process started with `--permission` (no fs outside its own script and the QuickJS packages, no network,
+//     no child process, no worker, no addon), an EMPTY environment and a V8 heap cap. The parent SIGKILLs it at the
+//     wall-clock limit, on cancel, or on any protocol violation.
+//  2. QuickJS compiled to WebAssembly inside it, with a memory limit, a stack limit and a compute (interrupt) budget,
+//     and no host bindings except the three functions in ./sandbox-child.ts.
+//  3. Here: the child is treated as hostile. Its messages are validated, its call count is enforced again, and what it
+//     returns is only ever parsed as JSON, never evaluated.
+//
+// Node only. `node:child_process` and friends are imported lazily, and nothing in the browser entry reaches this file.
+
+import type { ChildProcess, ForkOptions } from "node:child_process";
+import type { ResolvedLimits } from "./config.js";
+
+/** What a tool call from the program came back as. `json` is the value's JSON text; the sandbox parses it itself. */
+export type HostCallReply = { ok: true; json: string } | { ok: false; code: string; message: string };
+
+export interface SandboxRun {
+  source: string;
+  /** server -> tool names the program may call. Anything else is refused here, whatever the child asks. */
+  manifest: Record<string, string[]>;
+  limits: ResolvedLimits;
+  /** Run one tool call (`seq` counts from 1). `argsJson` is the program's argument object as JSON text, size-checked. */
+  onCall(server: string, tool: string, argsJson: string, seq: number): Promise<HostCallReply>;
+  /** Cancels the run (the child is killed). */
+  signal?: AbortSignal;
+}
+
+export interface SandboxOutcome {
+  ok: boolean;
+  /** JSON text of the program's result ("" when it returned undefined). */
+  result?: string;
+  /** The result was longer than `maxResultBytes` and has been cut. */
+  truncated: boolean;
+  logs: string;
+  logsTruncated: boolean;
+  error?: { code: string; message: string };
+  calls: number;
+  ms: number;
+}
+
+const HERE = import.meta.url;
+const CHILD_EXT = HERE.endsWith(".ts") ? "ts" : "js";
+const READY_TIMEOUT_MS = 15_000;
+const MAX_ARGS_BYTES = 1_000_000;
+
+/** Is the optional dependency installed? Returns the entry file it resolves to, or why not. */
+export async function locateQuickJs(): Promise<{ ok: true; entry: string } | { ok: false; reason: string }> {
+  try {
+    const { createRequire } = await import("node:module");
+    const { realpathSync } = await import("node:fs");
+    return { ok: true, entry: realpathSync(createRequire(HERE).resolve("quickjs-emscripten")) };
+  } catch {
+    return { ok: false, reason: "the optional dependency `quickjs-emscripten` is not installed (npm install quickjs-emscripten)" };
+  }
+}
+
+/** The directories the child may read: its own script, and the QuickJS packages (the nearest node_modules and what its symlinks point at). */
+async function readRoots(entry: string): Promise<string[]> {
+  const { fileURLToPath } = await import("node:url");
+  const { readdirSync, realpathSync, statSync } = await import("node:fs");
+  const path = await import("node:path");
+  const roots = new Set<string>([fileURLToPath(new URL(`./sandbox-child.${CHILD_EXT}`, HERE))]);
+  const marker = `${path.sep}node_modules${path.sep}`;
+  const at = entry.lastIndexOf(marker);
+  if (at >= 0) {
+    const nm = entry.slice(0, at + marker.length - 1);
+    roots.add(nm);
+    // A layout that links packages from elsewhere (pnpm): allow what each link resolves to, and nothing more.
+    for (const name of readdirSync(nm)) {
+      if (name.startsWith(".")) continue;
+      const dirs = name.startsWith("@") ? readdirSync(path.join(nm, name)).map((n) => path.join(nm, name, n)) : [path.join(nm, name)];
+      for (const d of dirs) {
+        try {
+          if (statSync(d).isDirectory()) roots.add(realpathSync(d));
+        } catch {
+          /* a dangling link */
+        }
+      }
+    }
+  }
+  return [...roots];
+}
+
+/** The flags the child is started with. Exported so a test can start a probe under exactly the same restrictions. */
+export async function sandboxExecArgv(heapMb = 128): Promise<{ script: string; execArgv: string[] }> {
+  const found = await locateQuickJs();
+  if (!found.ok) throw new SandboxUnavailableError(found.reason);
+  const { fileURLToPath } = await import("node:url");
+  const roots = await readRoots(found.entry);
+  return {
+    script: fileURLToPath(new URL(`./sandbox-child.${CHILD_EXT}`, HERE)),
+    execArgv: ["--permission", ...roots.map((r) => `--allow-fs-read=${r}`), `--max-old-space-size=${heapMb}`, "--disallow-code-generation-from-strings"],
+  };
+}
+
+/** How the child is started (besides the flags): nothing from the gate's environment, no stdio but the IPC channel. */
+export const SANDBOX_FORK_OPTIONS = {
+  env: {}, // nothing from the gate's environment (tokens, keys) is visible to the program or to a breakout
+  stdio: ["ignore", "ignore", "ignore", "ipc"],
+  serialization: "json",
+  cwd: "/",
+} as const satisfies Pick<ForkOptions, "env" | "stdio" | "serialization" | "cwd">;
+
+export class SandboxUnavailableError extends Error {
+  readonly code = "sandbox_unavailable";
+  constructor(message: string) {
+    super(message);
+    this.name = "SandboxUnavailableError";
+  }
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** Run one program. Never throws for anything the program does; resolves with an outcome that says what happened. */
+export async function runInSandbox(run: SandboxRun): Promise<SandboxOutcome> {
+  const { fork } = await import("node:child_process");
+  const { script, execArgv } = await sandboxExecArgv();
+  const { limits } = run;
+  const t0 = Date.now();
+
+  const child: ChildProcess = fork(script, [], { ...SANDBOX_FORK_OPTIONS, stdio: [...SANDBOX_FORK_OPTIONS.stdio], execArgv });
+
+  return new Promise<SandboxOutcome>((resolve) => {
+    let calls = 0;
+    let logs = "";
+    let logsTruncated = false;
+    let settled = false;
+    let started = false;
+    let timer: NodeJS.Timeout | undefined;
+    const ready = setTimeout(() => end({ code: "sandbox_unavailable", message: "the sandbox process did not start in time" }), READY_TIMEOUT_MS);
+
+    const finish = (o: Omit<SandboxOutcome, "calls" | "ms" | "logs" | "logsTruncated" | "truncated"> & Partial<SandboxOutcome>): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(ready);
+      if (timer) clearTimeout(timer);
+      run.signal?.removeEventListener("abort", onAbort);
+      child.removeAllListeners();
+      child.on("error", () => {}); // killing a process that already left must not become an unhandled error
+      child.kill("SIGKILL");
+      resolve({ truncated: false, logs, logsTruncated, calls, ms: Date.now() - t0, ...o });
+    };
+    const end = (error: { code: string; message: string }, extra: Partial<SandboxOutcome> = {}): void => finish({ ok: false, error, ...extra });
+    const onAbort = (): void => end({ code: "cancelled", message: "the request was cancelled; the program was stopped" });
+    if (run.signal?.aborted) {
+      onAbort();
+      return;
+    }
+    run.signal?.addEventListener("abort", onAbort, { once: true });
+
+    child.on("error", (e) => end({ code: "sandbox_unavailable", message: `the sandbox process failed: ${e.message}` }));
+    child.on("exit", (code, signal) =>
+      end({ code: "sandbox_crashed", message: `the sandbox process ended unexpectedly (${signal ?? `exit ${code}`}); the program may have used more memory than the sandbox allows` }),
+    );
+
+    child.on("message", (raw: unknown) => {
+      if (settled || !isRecord(raw)) return;
+      if (raw.t === "ready" && !started) {
+        started = true;
+        clearTimeout(ready);
+        timer = setTimeout(() => end({ code: "timeout", message: `the program ran for more than ${limits.timeoutMs} ms (waiting on tool calls and approvals counts)` }), limits.timeoutMs);
+        child.send({
+          t: "run",
+          source: run.source,
+          manifest: run.manifest,
+          limits: {
+            memoryBytes: limits.memoryBytes,
+            cpuMs: limits.cpuMs,
+            maxStackBytes: 512 * 1024,
+            maxLogBytes: limits.maxLogBytes,
+            maxResultBytes: limits.maxResultBytes,
+            maxCalls: limits.maxCalls,
+            maxCallResultBytes: limits.maxCallResultBytes,
+          },
+        });
+        return;
+      }
+      if (!started) return;
+      if (raw.t === "call") {
+        const { id, server, tool, args } = raw;
+        if (typeof id !== "number" || typeof server !== "string" || typeof tool !== "string" || typeof args !== "string") return end({ code: "sandbox_crashed", message: "the sandbox sent a malformed call" });
+        if (++calls > limits.maxCalls) return end({ code: "limit_calls", message: `a run may make at most ${limits.maxCalls} tool calls` });
+        const reply = (r: HostCallReply): void => {
+          if (!settled) child.send({ t: "reply", id, ...r });
+        };
+        if (!Object.hasOwn(run.manifest, server) || !run.manifest[server]!.includes(tool)) {
+          return reply({ ok: false, code: "unknown_tool", message: `${server}.${tool} is not available to this program` });
+        }
+        if (args.length > MAX_ARGS_BYTES) return reply({ ok: false, code: "too_large", message: `the arguments of ${server}.${tool} are larger than ${MAX_ARGS_BYTES} bytes` });
+        run
+          .onCall(server, tool, args, calls)
+          .then(reply, (e: unknown) => reply({ ok: false, code: "error", message: e instanceof Error ? e.message : String(e) }));
+        return;
+      }
+      if (raw.t === "log") {
+        if (typeof raw.line !== "string") return;
+        if (raw.cut === true) logsTruncated = true;
+        if (logs.length >= limits.maxLogBytes) logsTruncated = true;
+        else {
+          const room = limits.maxLogBytes - logs.length - (logs ? 1 : 0);
+          logs += (logs ? "\n" : "") + raw.line.slice(0, Math.max(0, room));
+          if (raw.line.length > room) logsTruncated = true;
+        }
+        return;
+      }
+      if (raw.t === "done") {
+        if (raw.ok === true && typeof raw.result === "string") {
+          const cut = Buffer.byteLength(raw.result) > limits.maxResultBytes;
+          return finish({ ok: true, result: cut ? raw.result.slice(0, limits.maxResultBytes) : raw.result, truncated: cut || raw.truncated === true });
+        }
+        const e = isRecord(raw.error) ? raw.error : {};
+        return end({ code: typeof e.code === "string" ? e.code.slice(0, 40) : "error", message: typeof e.message === "string" ? e.message.slice(0, 2000) : "the program failed" });
+      }
+    });
+  });
+}
