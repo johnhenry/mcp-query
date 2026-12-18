@@ -42,9 +42,11 @@ const BOOTSTRAP = `(function (manifestJson, hostCall, hostLog, hostDone) {
   };
   const names = (o) => { const all = keys(o); return all.slice(0, 20).join(", ") + (all.length > 20 ? ", ... (" + all.length + " in all)" : ""); };
   // Reading a name that is not there is an error that says what is: a typo, or a tool the gate hides, looks the same.
-  const guarded = (target, describeMissing) => new Proxy(target, {
+  // The attempt is also reported to the host (as a call it refuses, which counts toward the call limit), so the gate can audit it.
+  const guarded = (target, describeMissing, report) => new Proxy(target, {
     get(t, k, receiver) {
       if (typeof k === "symbol" || k === "then" || k === "toJSON" || k in t) return Reflect.get(t, k, receiver);
+      try { report(String(k)); } catch (e) { /* the report is best effort */ }
       throw fail("unknown_tool", describeMissing(String(k)));
     },
   });
@@ -57,10 +59,10 @@ const BOOTSTRAP = `(function (manifestJson, hostCall, hostLog, hostDone) {
       defineProperty(api, tool, { value: freeze(fn), enumerable: true });
     }
     freeze(api);
-    defineProperty(gate, server, { value: guarded(api, (k) => "gate." + server + "." + k + " is not available: it does not exist, or the gate does not offer it to you. Tools on " + server + ": " + names(api) + " (gate_search_api shows signatures)."), enumerable: true });
+    defineProperty(gate, server, { value: guarded(api, (k) => "gate." + server + "." + k + " is not available: it does not exist, or the gate does not offer it to you. Tools on " + server + ": " + names(api) + " (gate_search_api shows signatures).", (k) => { hostCall(server, k, "{}"); }), enumerable: true });
   }
   freeze(gate);
-  defineProperty(globalThis, "gate", { value: guarded(gate, (k) => "gate." + k + " is not available. Servers: " + names(gate) + "."), enumerable: true });
+  defineProperty(globalThis, "gate", { value: guarded(gate, (k) => "gate." + k + " is not available. Servers: " + names(gate) + ".", (k) => { hostCall(k, "", "{}"); }), enumerable: true });
   const show = (v) => { if (typeof v === "string") return v; try { const s = JSONstringify(v); return s === undefined ? String(v) : s; } catch (e) { return String(v); } };
   const log = function () { hostLog(joinOf(mapOf(arguments, show), " ")); };
   defineProperty(globalThis, "console", { value: freeze({ log, info: log, debug: log, warn: log, error: log }), enumerable: false });

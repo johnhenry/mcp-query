@@ -26,6 +26,8 @@ export interface SandboxRun {
   limits: ResolvedLimits;
   /** Run one tool call (`seq` counts from 1). `argsJson` is the program's argument object as JSON text, size-checked. */
   onCall(server: string, tool: string, argsJson: string, seq: number): Promise<HostCallReply>;
+  /** A call the program made that is not in the manifest (refused here, never run): so it can still be audited. */
+  onRefused?(server: string, tool: string, seq: number): void;
   /** Cancels the run (the child is killed). */
   signal?: AbortSignal;
 }
@@ -162,6 +164,13 @@ export class SandboxUnavailableError extends Error {
   }
 }
 
+/** `s` cut to at most `max` BYTES of UTF-8 (the limits are in bytes; a string's `.length` counts UTF-16 units and can be a quarter of that). */
+const cutBytes = (s: string, max: number): string => {
+  if (max <= 0) return "";
+  if (Buffer.byteLength(s) <= max) return s;
+  return Buffer.from(s).subarray(0, max).toString("utf8").replace(/\uFFFD+$/, "");
+};
+
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 /** Run one program. Never throws for anything the program does; resolves with an outcome that says what happened. */
@@ -238,6 +247,11 @@ export async function runInSandbox(run: SandboxRun): Promise<SandboxOutcome> {
           if (!settled) child.send({ t: "reply", id, ...r });
         };
         if (!Object.hasOwn(run.manifest, server) || !run.manifest[server]!.includes(tool)) {
+          try {
+            run.onRefused?.(server.slice(0, 200), tool.slice(0, 200), calls);
+          } catch {
+            /* an audit sink's failure is not the sandbox's */
+          }
           return reply({ ok: false, code: "unknown_tool", message: `${server}.${tool} is not available to this program` });
         }
         if (args.length > MAX_ARGS_BYTES) return reply({ ok: false, code: "too_large", message: `the arguments of ${server}.${tool} are larger than ${MAX_ARGS_BYTES} bytes` });
@@ -249,18 +263,20 @@ export async function runInSandbox(run: SandboxRun): Promise<SandboxOutcome> {
       if (raw.t === "log") {
         if (typeof raw.line !== "string") return;
         if (raw.cut === true) logsTruncated = true;
-        if (logs.length >= limits.maxLogBytes) logsTruncated = true;
+        const used = Buffer.byteLength(logs);
+        if (used >= limits.maxLogBytes) logsTruncated = true;
         else {
-          const room = limits.maxLogBytes - logs.length - (logs ? 1 : 0);
-          logs += (logs ? "\n" : "") + raw.line.slice(0, Math.max(0, room));
-          if (raw.line.length > room) logsTruncated = true;
+          const room = limits.maxLogBytes - used - (logs ? 1 : 0);
+          const kept = cutBytes(raw.line, room);
+          logs += (logs ? "\n" : "") + kept;
+          if (kept.length < raw.line.length) logsTruncated = true;
         }
         return;
       }
       if (raw.t === "done") {
         if (raw.ok === true && typeof raw.result === "string") {
           const cut = Buffer.byteLength(raw.result) > limits.maxResultBytes;
-          return finish({ ok: true, result: cut ? raw.result.slice(0, limits.maxResultBytes) : raw.result, truncated: cut || raw.truncated === true });
+          return finish({ ok: true, result: cut ? cutBytes(raw.result, limits.maxResultBytes) : raw.result, truncated: cut || raw.truncated === true });
         }
         const e = isRecord(raw.error) ? raw.error : {};
         return end({ code: typeof e.code === "string" ? e.code.slice(0, 40) : "error", message: typeof e.message === "string" ? e.message.slice(0, 2000) : "the program failed" });

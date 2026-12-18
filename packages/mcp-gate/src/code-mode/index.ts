@@ -213,6 +213,9 @@ export function createCodeMode(setting: ResolvedCodeMode, hooks: CodeModeHooks):
         manifest,
         limits: typeof timeoutMs === "number" ? { ...limits, timeoutMs: Math.min(timeoutMs, limits.timeoutMs) } : limits,
         onCall,
+        // A call to something the program was never offered (a typo, a hidden or denied-at-discovery tool) is still an attempt: audited, as a denial, with the run id.
+        onRefused: (server, tool, seq) =>
+          hooks.audit({ at: Date.now(), ms: 0, server, kind: "call", target: tool, principal: ctx.meta?.principal, outcome: "denied", error: "not offered to this program (not in the tools the gate lists for this caller)", run: { kind: "code-mode", id: runId, seq } }),
         signal: aborter.signal,
       });
     } catch (e) {

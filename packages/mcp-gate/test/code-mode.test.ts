@@ -565,3 +565,22 @@ describe("a large upstream (about 150 tools)", () => {
     expect(one.length).toBeLessThan(800);
   });
 });
+
+describe("review fixes", () => {
+  it("a call to a tool the program was never offered is refused and still audited (denied, with the run id)", async () => {
+    const r = await rig({ up: [T("ok", () => text("1")), T("hidden", () => text("2"))] }, { policy: { deny: ["up.hidden"] }, approval: { handler: () => "deny", discovery: "hidden" } });
+    const p = await r.run('try { await gate.up.hidden({}); } catch (e) { return e.code } finally {}');
+    expect(p.ok).toBe(true);
+    expect(r.ups.up!.calls.map((c) => c.name)).not.toContain("hidden");
+    const e = r.audit.find((a) => a.target === "hidden");
+    expect(e).toMatchObject({ outcome: "denied", server: "up", kind: "call", run: { kind: "code-mode", id: p.runId, seq: 1 } });
+  });
+
+  it("log and result limits are in bytes, not UTF-16 units", async () => {
+    const r = await rig({ up: [echo] }, { codeMode: { limits: { maxLogBytes: 100, maxResultBytes: 200 } } });
+    const p = await r.run('console.log("é".repeat(500)); return "é".repeat(500)');
+    expect(Buffer.byteLength(p.logs ?? "")).toBeLessThanOrEqual(100);
+    expect(p.truncated).toBe(true);
+    expect(Buffer.byteLength(p.result as string)).toBeLessThanOrEqual(200);
+  });
+});
