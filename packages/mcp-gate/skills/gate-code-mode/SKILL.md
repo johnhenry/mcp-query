@@ -66,7 +66,7 @@ return details.map((d) => ({ id: d.id, reporter: d.reporter }));
 ```
 
 Three tool calls, and you saw none of their results, only this. Note `[EMAIL]`: the gate's redaction applied to what the program read, and it
-is applied again to what comes back, so nothing the program does can reveal the original.
+is applied again to what comes back, so the program never sees the original of anything a rule matches (a value an upstream encodes before the gate sees it is not matched).
 
 ## What the sandbox is
 
