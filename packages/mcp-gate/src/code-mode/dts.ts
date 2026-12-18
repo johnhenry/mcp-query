@@ -19,7 +19,13 @@ interface Ctx {
   refs: Set<string>;
   maxDescription: number;
   maxEnum: number;
+  /** Shared by every copy of the context: a hostile schema (a few `$ref`s that each expand twice, or 100000 nested `anyOf`) must cost bounded time and stack. */
+  work: { nodes: number; level: number };
 }
+
+/** Most schema nodes visited, and deepest nesting followed, for one signature. Real tool schemas are far below both. */
+const MAX_NODES = 4000;
+const MAX_LEVEL = 40;
 
 const IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const isObj = (v: unknown): v is Schema => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -117,8 +123,18 @@ function base(s: Schema, type: string | undefined, ctx: Ctx): string {
   }
 }
 
-/** The TypeScript type expression for a JSON Schema (any shape in, `unknown` when it cannot say). */
+/** The TypeScript type expression for a JSON Schema (any shape in, `unknown` when it cannot say). Bounded in time and depth whatever the schema. */
 function tsOf(input: unknown, ctx: Ctx): string {
+  if (--ctx.work.nodes < 0 || ctx.work.level >= MAX_LEVEL) return "unknown";
+  ctx.work.level++;
+  try {
+    return tsOfNode(input, ctx);
+  } finally {
+    ctx.work.level--;
+  }
+}
+
+function tsOfNode(input: unknown, ctx: Ctx): string {
   if (input === true) return "unknown";
   if (input === false) return "never";
   if (!isObj(input)) return "unknown";
@@ -167,6 +183,7 @@ const ctxFor = (root: unknown, o: DtsOptions): Ctx => ({
   refs: new Set(),
   maxDescription: o.maxDescription ?? 160,
   maxEnum: o.maxEnum ?? 24,
+  work: { nodes: MAX_NODES, level: 0 },
 });
 
 /** The TypeScript type of a JSON Schema, on one line. */

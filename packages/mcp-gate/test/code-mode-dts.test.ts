@@ -118,3 +118,21 @@ describe("toolDeclaration", () => {
     expect(toolDeclaration("big", { inputSchema: wide }, { maxChars: 50 })).toBe("big(args?: Record<string, unknown>): Promise<unknown>;");
   });
 });
+
+describe("a hostile schema costs bounded time and stack", () => {
+  it("does not blow up on `$ref`s that each expand twice (2^n), on wide ref fan-out, or on 100000 nested anyOf", () => {
+    const defs: Record<string, unknown> = {};
+    for (let i = 0; i < 40; i++) defs[`d${i}`] = { anyOf: [{ $ref: `#/$defs/d${i + 1}` }, { $ref: `#/$defs/d${i + 1}` }] };
+    defs.d40 = { type: "string" };
+    const fan: Record<string, unknown> = {};
+    for (let i = 0; i < 8; i++) fan[`o${i}`] = { type: "object", properties: Object.fromEntries(Array.from({ length: 12 }, (_, k) => [`p${k}`, { $ref: `#/$defs/o${i + 1}` }])) };
+    fan.o8 = { type: "string" };
+    let nested: unknown = { type: "string" };
+    for (let i = 0; i < 100_000; i++) nested = { anyOf: [nested] };
+    const t0 = Date.now();
+    expect(toolDeclaration("a", { inputSchema: { type: "object", $defs: defs, properties: { x: { $ref: "#/$defs/d0" } } } })).toContain("a(");
+    expect(toolDeclaration("b", { inputSchema: { type: "object", $defs: fan, properties: { x: { $ref: "#/$defs/o0" } } } })).toContain("b(");
+    expect(toolDeclaration("c", { inputSchema: { type: "object", properties: { x: nested } } })).toContain("c(");
+    expect(Date.now() - t0).toBeLessThan(2000);
+  });
+});
