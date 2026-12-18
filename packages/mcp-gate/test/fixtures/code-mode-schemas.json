@@ -1,0 +1,58 @@
+{
+  "_note": "Schemas copied from this repo's own tests (provenance in each `from`), kept verbatim so the converter is tested on shapes the repo already uses, plus the draft/2020 forms mcp-lint accepts.",
+  "cases": [
+    {
+      "from": "packages/mcp-query/test/codegen.test.ts (github.create_issue)",
+      "inputSchema": { "type": "object", "properties": { "title": { "type": "string" }, "labels": { "type": "array", "items": { "type": "string" } }, "priority": { "enum": ["low", "high"] } }, "required": ["title"] },
+      "inputTs": "{ title: string; labels?: string[]; priority?: \"low\" | \"high\" }"
+    },
+    {
+      "from": "packages/mcp-query/test/codegen.test.ts (get-structured-content)",
+      "inputSchema": { "type": "object", "properties": { "city": { "type": "string" } }, "required": ["city"] },
+      "outputSchema": { "type": "object", "properties": { "temperature": { "type": "number", "description": "Temperature in celsius" }, "conditions": { "type": "string" } }, "required": ["temperature", "conditions"] },
+      "outputTs": "{ /** Temperature in celsius */ temperature: number; conditions: string }"
+    },
+    {
+      "from": "packages/mcp-query/test/routing-headers.test.ts (x-mcp-header annotations)",
+      "inputSchema": { "type": "object", "properties": { "region": { "type": "string", "x-mcp-header": "Region" }, "retries": { "type": "integer", "x-mcp-header": "Retries" }, "dry": { "type": "boolean", "x-mcp-header": "Dry" }, "nested": { "type": "object", "properties": { "zone": { "type": "string", "x-mcp-header": "Zone" } } }, "free": { "type": "string" } } },
+      "inputTs": "{ region?: string; retries?: number; dry?: boolean; nested?: { zone?: string }; free?: string }"
+    },
+    {
+      "from": "packages/mcp-gate/test/files.test.ts (x-mcp-file)",
+      "inputSchema": { "type": "object", "properties": { "file": { "type": "object", "x-mcp-file": { "maxSize": 1000000 }, "properties": {}, "required": ["id", "mimeType", "size"] } }, "required": ["file"] },
+      "inputTs": "{ file: {} }"
+    },
+    {
+      "from": "packages/mcp-lint/test/lint.test.ts (2020-12 prefixItems)",
+      "inputSchema": { "$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object", "properties": { "t": { "type": "array", "prefixItems": [{ "type": "string" }] } } },
+      "inputTs": "{ t?: [string] }"
+    },
+    {
+      "from": "packages/mcp-lint/test/lint.test.ts (draft-07 tuple items)",
+      "inputSchema": { "type": "object", "properties": { "p": { "type": "array", "items": [{ "type": "string" }] } }, "dependencies": { "a": ["b"] } },
+      "inputTs": "{ p?: [string] }"
+    },
+    {
+      "from": "packages/mcp-lint/test/lint.test.ts (array and boolean outputSchemas)",
+      "inputSchema": { "type": "object" },
+      "outputSchema": { "type": "array", "items": { "type": "string" } },
+      "outputTs": "string[]"
+    },
+    {
+      "from": "packages/mcp-lint/test/lint.test.ts (boolean outputSchema)",
+      "inputSchema": { "type": "object" },
+      "outputSchema": true,
+      "outputTs": "unknown"
+    },
+    {
+      "from": "packages/mcp-lint/test/lint.test.ts (freeform)",
+      "inputSchema": { "type": "object", "additionalProperties": true },
+      "inputTs": "Record<string, unknown>"
+    },
+    {
+      "from": "packages/mcp-docs/test/render.test.ts (boolean and null property schemas)",
+      "inputSchema": { "type": "object", "properties": { "x": true, "y": null } },
+      "inputTs": "{ x?: unknown; y?: unknown }"
+    }
+  ]
+}

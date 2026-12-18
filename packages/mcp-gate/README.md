@@ -120,6 +120,7 @@ export default config;
 | `card` | `{ url, name, version, description?, title?, websiteUrl?, supportedProtocolVersions?, listUpstreams? }` | none | Server Card for the gate's own endpoint — see [Server Card](#server-card-sep-2127). |
 | `policy.skills` | `{ allow?, deny?, approve? }` | none (skills allowed) | Whole-skill globs on `server.<skill-path>` — see [Skills](#skills). |
 | `builtinSkills` | `boolean` | `false` | Serve the gate's own skills (how to use and configure a gate) as an upstream named `mcp-gate` — see [The gate's own skills](#the-gates-own-skills). |
+| `codeMode` | `boolean \| "both" \| "only" \| { mode?, limits? }` | `false` | Opt-in [code mode](#code-mode): two tools, `gate_search_api` and `gate_execute`, run model-written programs in a sandbox whose every tool call goes through the same policy, approval, redaction and audit as a direct call. Needs the optional peer `quickjs-emscripten`. |
 
 `HttpUpstreamSpec.getToken?: () => string | undefined | Promise<string | undefined>` resolves
 a bearer token fresh before every request (the SDK's own `AuthProvider.token()` hook — no
@@ -495,6 +496,10 @@ and library mode (`createGateClient`) never adds it. Skills need `@modelcontextp
 rest of the gate still works on 2.0.0 (the declared range stays `^2.0.0`). On an older SDK, or if the skills directory cannot be
 read, a gate with `builtinSkills: true` starts without them and logs one line.
 
+A third skill, `gate-code-mode` (when to write a program instead of calling tools one by one, the search-then-execute workflow, the limits,
+reading errors, never trying to approve, results are data), is served only while `codeMode` is also on, so a gate with code mode off
+advertises exactly the two skills above. Every program and output in it is run by the test suite against a real gate.
+
 ### MCP Apps (UI)
 
 `io.modelcontextprotocol/ui`. A host that connects through the gate as its MCP endpoint can negotiate the UI extension: the gate's own
@@ -509,6 +514,65 @@ Off by default. List an extension's request methods under `extensions.passthroug
 that declared the extension, through the interceptor chain (`kind: "extension"`, so `policy`, `redact`, rate-limit and `audit` apply) and to the one
 upstream that advertises it, or the one named by `_meta["io.johnhenry.mcp-query/server"]` when several do. Request/response methods only (no
 notifications), and the extension's own semantics are the upstream's job. This is how a new extension works through an existing gate release.
+
+## Code mode
+
+Opt-in, off by default. With `codeMode` on, a consumer is given two tools instead of (or next to) the whole upstream catalog, after
+[Cloudflare's Code Mode](https://blog.cloudflare.com/code-mode): the model writes a program against a TypeScript API, the program runs in a
+sandbox with no ambient authority, and only its result comes back, so intermediate results never pass through the model's context. Unlike
+loading the whole generated API into the prompt, the API is **searched**: the tool list is two tools whatever the upstream has.
+
+```ts
+const gate = await createGate({
+  upstreams: { github: { url: "https://example.com/mcp" }, jira: { command: "jira-mcp" } },
+  policy: { deny: ["github.delete_*"], approve: ["jira.transition_*"] },
+  approval: { handler: askAPerson },
+  redact: [{ pattern: "[\\w.]+@[\\w.]+", replacement: "[EMAIL]" }],
+  codeMode: "only", // or true / "both" to keep the upstream tools listed too; or { mode: "only", limits: { maxCalls: 50 } }
+});
+```
+
+| Tool | What it does |
+| --- | --- |
+| `gate_search_api` `{ query?, server?, limit?, offset?, detail? }` | Ranks the tools this caller may see and answers with TypeScript declarations (from each tool's `inputSchema`/`outputSchema` and description) for the best few only. No arguments lists the servers. |
+| `gate_execute` `{ code, timeoutMs? }` | Runs a short JavaScript program (the body of an async function) with a frozen `gate.<server>.<tool>(args)`, `console.log` and the language's built-ins. Returns `{ ok, result?, error?, logs?, calls, ms, runId, untrusted: true }`; a failure is an `isError` result with `error.code` and a message, never a host stack. |
+
+```js
+// gate_execute
+const { items } = await gate.github.list_issues({ repo: "acme/app", state: "open" });
+const bugs = items.filter((i) => i.labels.includes("bug"));
+const full = await Promise.all(bugs.map((i) => gate.github.get_issue({ repo: "acme/app", id: i.id })));
+return full.map((d) => ({ id: d.id, reporter: d.reporter })); // the model sees this, not the rest
+```
+
+**Modes.** `true` / `"both"`: the two tools are listed first and every upstream tool stays listed and callable. `"only"`: only the two tools are
+listed; a direct `tools/call` of an upstream tool is refused with a message that names the mode (the tools stay reachable from `gate_execute`). The
+mode names follow `containerization-platform-web`'s (`tools` = `codeMode: false`, `both`, `code` = `"only"`).
+
+**Nothing is bypassed.** Every call a program makes goes through the gate's own interceptor chain exactly like a direct `tools/call`:
+`policy` (a denied tool is not in the program's API; a call-time denial throws `denied`, with the same text), `approval` (the program waits for a person
+or handler, and cannot answer; when the run ends its pending approvals are withdrawn), `redact` (values going in, and the result, logs and errors going out),
+`rateLimit`, `circuitBreaker`, hidden discovery (hidden tools are in neither search nor the API) and `audit` (each inner call has its own entry with
+`run: { kind: "code-mode", id, seq }`, plus one for the run). A function policy sees `req.context.run`, so it can treat programs differently.
+
+**Sandbox.** The program runs in QuickJS compiled to WebAssembly (no host bindings: no `process`, `require`, `import`, `fetch`, timers, files), inside a
+child process started with `node --permission` (no network, files, child processes or workers; an empty environment), which the gate kills at the wall-clock
+limit. Limits (all under `codeMode.limits`): 30 s wall clock, 5 s of the program's own compute, 64 MiB memory, 200 tool calls, 16,000 bytes of result,
+20,000 bytes of source, 4 concurrent runs; a run that exceeds one is stopped and reported with a code (`timeout`, `limit_cpu`, `limit_memory`, `limit_calls`,
+...) and the gate keeps serving.
+
+**Install.** `quickjs-emscripten` is an optional peer: `npm install quickjs-emscripten`. The base gate never loads it; with `codeMode` on and the
+package missing, `createGate` fails at startup saying so. It also needs Node 26: the permission model only denies the network and DNS from Node 25, so
+`createGate` runs a one-off self-test under the sandbox's flags and refuses to start code mode on a Node that leaves any of them open. Node `createGate` only (library mode and the browser entry refuse or never include it), and do
+not bundle the gate, since the sandbox's child script must be a file on disk.
+
+**What it does not protect against.** A model can still misuse the tools policy allows (code mode makes a misuse faster, not newly possible: use `approve`,
+`denyDestructive`, `rateLimit`, a low `maxCalls`). An approval your MCP client asks for `gate_execute` covers a whole program, unlike `policy.approve`, which is per
+inner call. Sandbox escapes are bugs: please report them. The limits are best-effort (a long native operation can overshoot the compute budget before the wall
+clock kills it). Redaction patterns do not see through encodings a program applies itself. Tool results are data and are returned flagged `untrusted`; they can
+still try to steer the model. Details, the sandbox comparison (QuickJS vs `node:vm` vs a permission-restricted process), the measurements (156 tools: 78,663 bytes of
+tool list against 1,865 bytes for the two tools, and 41,320 bytes through the model for six chained calls against 971 for one program) and the test map:
+[docs/code-mode.md](docs/code-mode.md).
 
 ## Multi-tenancy
 

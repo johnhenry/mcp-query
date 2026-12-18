@@ -198,6 +198,8 @@ export interface CallAuditEntry {
   principal?: unknown;
   /** Verified routing facts (method, name, `x-mcp-header` values) of the request, when a gateway recorded them; see {@link CallContext.routing}. */
   routing?: RoutingInfo;
+  /** Set when the call was one step of a program a gateway ran on the caller's behalf (mcp-gate's code mode): see {@link CallContext.run}. */
+  run?: CallRunInfo;
   outcome: "ok" | "denied" | "error";
   error?: string;
   /** Set when this call was one hop of a multi-round-trip (MRTR) exchange: it returned `input_required` ("request") or carried the consumer's answers ("response"). */
@@ -211,6 +213,20 @@ export interface RequestTimeoutOpts {
   timeout?: number;
   resetTimeoutOnProgress?: boolean;
   maxTotalTimeout?: number;
+}
+
+/**
+ * Marks a call as one step of a larger run (a program a gateway executes for the caller, e.g. mcp-gate's
+ * code mode) so audit and policy can tell it from a direct call. It is set by the host that starts the
+ * run, never read from a caller's `_meta`, and never sent upstream.
+ */
+export interface CallRunInfo {
+  /** What started the run (`"code-mode"`). */
+  kind: string;
+  /** One id per run, shared by every call it makes and by the entry for the run itself. */
+  id: string;
+  /** This call's position in the run, from 1. */
+  seq: number;
 }
 
 /**
@@ -231,6 +247,8 @@ export interface CallContext {
    * header, and never read from a caller's `_meta`); it is not sent upstream.
    */
   routing?: RoutingInfo;
+  /** Set when this call is one step of a run the host started on the caller's behalf; copied to the audit entry. Not sent upstream. */
+  run?: CallRunInfo;
   /**
    * Modern-era per-request log delivery (2026-07-28): attaches the
    * `io.modelcontextprotocol/logLevel` `_meta` key so the server emits
@@ -615,7 +633,7 @@ export class MCPClient {
   private audit(op: Operation, at: number, outcome: CallAuditEntry["outcome"], error?: string, result?: unknown): void {
     if (!this.onCall) return;
     const interaction = describeInteraction(result, op.interaction);
-    const entry: CallAuditEntry = { at, ms: Date.now() - at, server: op.peer, kind: op.kind, target: op.target, principal: (op.context?.meta as { principal?: unknown } | undefined)?.principal, ...(op.context?.routing ? { routing: op.context.routing } : {}), outcome, error, ...(interaction ? { interaction } : {}), ...(op.state.files ? { files: op.state.files as AuditFiles } : {}) };
+    const entry: CallAuditEntry = { at, ms: Date.now() - at, server: op.peer, kind: op.kind, target: op.target, principal: (op.context?.meta as { principal?: unknown } | undefined)?.principal, ...(op.context?.routing ? { routing: op.context.routing } : {}), ...(op.context?.run ? { run: op.context.run } : {}), outcome, error, ...(interaction ? { interaction } : {}), ...(op.state.files ? { files: op.state.files as AuditFiles } : {}) };
     try {
       const r = this.onCall(entry);
       if (r && typeof (r as PromiseLike<unknown>).then === "function") {

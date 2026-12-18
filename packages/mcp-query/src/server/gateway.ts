@@ -8,19 +8,19 @@
 //   createGatewayHandler — 2026-07-28-era: createMcpHandler's per-exchange Server
 //                          instances, with subscriptions/listen fan-out via ServerNotifier.
 
-import { createMcpHandler, inputRequired, Server, SdkError, SdkErrorCode, CLIENT_CAPABILITIES_META_KEY, type CreateMcpHandlerOptions, type McpHttpHandler } from "@modelcontextprotocol/server";
+import { createMcpHandler, inputRequired, Server, SdkError, SdkErrorCode, ProtocolError, INVALID_PARAMS, CLIENT_CAPABILITIES_META_KEY, type CreateMcpHandlerOptions, type McpHttpHandler } from "@modelcontextprotocol/server";
 import { withRoutingGuard } from "./routingGuard.js";
 import { routingFromBody } from "../core/routingHeaders.js";
 import { MissingRequiredClientCapabilityError } from "@modelcontextprotocol/client";
-import type { MCPClient, CallAuditEntry, CallContext } from "../core/client.js";
-import { MCPError } from "../core/types.js";
+import type { MCPClient, CallAuditEntry, CallContext, CallRunInfo } from "../core/client.js";
+import { MCPError, type Tool } from "../core/types.js";
 import { listKeyFor } from "../core/keys.js";
 import type { CacheKey } from "../core/keys.js";
 import { describeInteraction, isInputRequiredResult, type AuditInteraction, type ToolInteraction } from "../core/interaction.js";
 import { AuthorizationError } from "./authorize.js";
 import { applyInboundAuth, withListenAuth, type InboundAuthOptions } from "./inboundAuth.js";
 import { isInteractionRelay, type RelayIdentity, type RelayStep } from "./interactionRelay.js";
-import { TASKS_EXT } from "../core/tasksExt.js";
+import { TASKS_EXT, isTaskShaped } from "../core/tasksExt.js";
 import { SKILLS_EXT } from "../core/skillsExt.js";
 import {
   UI_EXT,
@@ -34,6 +34,7 @@ import {
   skillCallContext,
   stripUiMeta,
   upstreamMeta,
+  cleanMeta,
   type GatewayExtensions,
 } from "./gatewayExtensions.js";
 
@@ -66,6 +67,48 @@ export function interactionModeFor(interactions: GatewayInteractions | undefined
   if (interactions === undefined) return "answer";
   if (typeof interactions === "string") return interactions;
   return (Object.hasOwn(interactions.upstreams ?? {}, server) ? interactions.upstreams![server] : undefined) ?? interactions.default ?? "answer";
+}
+
+/** What a {@link GatewayLocalTools} tool is given for one call. */
+export interface GatewayLocalToolContext {
+  /** The caller's `_meta` (principal, partition, ...): after inbound auth, without the consumer's own capability claims. */
+  meta?: Record<string, unknown>;
+  /** Aborted when the consumer cancels the request or disconnects. */
+  signal?: AbortSignal;
+  /**
+   * The upstream tools a `tools/list` from this caller shows right now: after `filter` and `annotate`.
+   * `name` is the upstream's own tool name; `tool` is the entry as listed (its `name` qualified as listed).
+   * A tool the gateway hides is not in it.
+   */
+  listTools(): Array<{ server: string; name: string; tool: Tool }>;
+  /**
+   * Call an upstream tool the way a direct `tools/call` would: the same `_meta` hand-over, routing facts
+   * and interceptor chain (policy, approval, circuit breaker, rate limit, redaction, audit). `run` marks
+   * the call as one step of a larger run; it reaches the interceptors as `context.run` and the audit entry
+   * as `run`. Resolves to the tool's result, or rejects with whatever the chain rejects with (e.g. an
+   * `AuthorizationError`). An upstream that asks for input (`input_required`) or returns a task handle is
+   * not forwarded from here. This does not check what `listTools` shows: a caller that must honour hiding checks it first.
+   */
+  callTool(server: string, tool: string, args: Record<string, unknown>, opts?: { run?: CallRunInfo; signal?: AbortSignal }): Promise<unknown>;
+}
+
+/**
+ * Tools the gateway serves itself, next to (or instead of) the upstreams' (mcp-gate's code mode uses this).
+ * They are listed first, under the names given (never namespaced), and `call` runs them. They are not
+ * subject to `filter`/`annotate`; whatever they do to upstreams goes through {@link GatewayLocalToolContext.callTool}.
+ */
+export interface GatewayLocalTools {
+  /** The tools to list. Read on every `tools/list`. An upstream tool whose listed name equals one of these is left out of the list. */
+  list(): Tool[];
+  /**
+   * `"hide"`: the upstreams' tools are left out of `tools/list` and a `tools/call` naming one is refused with
+   * `refusal(name)`; the local tools are the whole tool surface. Default `"show"`.
+   */
+  upstream?: "show" | "hide";
+  /** The message for a refused upstream call when `upstream` is `"hide"`. */
+  refusal?: (name: string) => string;
+  /** Run a local tool. Return a tool result (`isError: true` for a tool-level failure) or throw for a protocol-level error. */
+  call(name: string, args: Record<string, unknown>, ctx: GatewayLocalToolContext): Promise<unknown>;
 }
 
 export interface GatewayOptions {
@@ -128,6 +171,8 @@ export interface GatewayOptions {
   skillFilter?: (server: string, uri: string) => boolean;
   /** Audit sink for refusals that never reach the interceptor chain (e.g. another tenant's task id). */
   audit?: (entry: CallAuditEntry) => void;
+  /** Tools the gateway serves itself; see {@link GatewayLocalTools}. Absent: `tools/list` and `tools/call` are exactly the upstreams'. */
+  localTools?: GatewayLocalTools;
 }
 
 /** What an {@link AnswerGuard} sees: one forwarded round's answers, before they go upstream. */
@@ -511,16 +556,55 @@ function buildGatewayServer(client: MCPClient, opts: GatewayOptions = {}, ids: T
   const findResourceServer = (uri: string): string | undefined =>
     servers().find((s) => client.listResources(s).some((r) => r.uri === uri));
 
+  // One upstream tool call made on behalf of a gateway-local tool: the same steps as a direct `tools/call`
+  // (name resolution, `_meta` hand-over, routing facts from the call itself, the interceptor chain), except
+  // that nothing the consumer declared is passed on, and an `input_required` or task result is refused.
+  const innerCall = async (s: string, tool: string, args: Record<string, unknown>, callerMeta: Record<string, unknown> | undefined, o: { run?: CallRunInfo; signal?: AbortSignal } | undefined): Promise<unknown> => {
+    const qualifiedName = qualify(s, tool);
+    const def = client.listTools(s).find((t) => t.name === tool);
+    const meta = upstreamMeta(callerMeta, client.connection(s), {});
+    const route = routing("tools/call", { name: qualifiedName, arguments: args }, def?.inputSchema);
+    const res = await viaUpstream(s, () =>
+      client.callTool(`${s}.${tool}`, args, { signal: o?.signal, context: { ...(meta ? { meta } : {}), routing: route, ...(o?.run ? { run: o.run } : {}) } }),
+    );
+    if (isInputRequiredResult(res) || isTaskShaped(res)) {
+      throw new MCPError("protocol", `${qualifiedName} answered with ${isTaskShaped(res) ? "a task" : "a request for input"}, which cannot be completed from here`, s);
+    }
+    return res;
+  };
+
   // ── tools ──
   server.setRequestHandler("tools/list", (req, ctx) => {
     const ss = sortedServers();
     // MCP Apps metadata is offered only to a consumer that declared the UI extension.
     const ui = Object.hasOwn(declaredExtensions(opts.extensions, server, ctx as never, req.params?._meta as Record<string, unknown> | undefined), UI_EXT);
-    const tools = ss.flatMap((s) => byKey(client.listTools(s), (t) => t.name).filter((t) => keep(s, "tool", t.name)).map((t) => ({ ...withMeta(ui ? t : stripUiMeta(t), s, "tool", t.name), name: qualify(s, t.name) })));
-    return { tools, ...listHint(ss, "tools", hasUi(tools)) };
+    const tools = upstreamTools(ui);
+    if (!opts.localTools) return { tools, ...listHint(ss, "tools", hasUi(tools)) };
+    // The gateway's own tools come first; an upstream tool listed under the same name is shadowed by them.
+    const own = opts.localTools.list();
+    const taken = new Set(own.map((t) => t.name));
+    return { tools: [...own, ...(opts.localTools.upstream === "hide" ? [] : tools.filter((t) => !taken.has(t.name)))], ...listHint(ss, "tools", true) };
   });
+  const upstreamEntries = (ui: boolean) =>
+    sortedServers().flatMap((s) => byKey(client.listTools(s), (t) => t.name).filter((t) => keep(s, "tool", t.name)).map((t) => ({ server: s, name: t.name, tool: { ...withMeta(ui ? t : stripUiMeta(t), s, "tool", t.name), name: qualify(s, t.name) } })));
+  const upstreamTools = (ui: boolean) => upstreamEntries(ui).map((e) => e.tool);
   server.setRequestHandler("tools/call", async (rawReq, ctx) => {
     const req = withEnvelope(rawReq, ctx);
+    const local = opts.localTools;
+    if (local && local.list().some((t) => t.name === req.params.name)) {
+      const callerMeta = cleanMeta(req.params._meta as Record<string, unknown> | undefined);
+      const args = (req.params.arguments as Record<string, unknown> | undefined) ?? {};
+      const ui = Object.hasOwn(declaredExtensions(opts.extensions, server, ctx as never, req.params._meta as Record<string, unknown> | undefined), UI_EXT);
+      return (await local.call(req.params.name, args, {
+        ...(callerMeta ? { meta: callerMeta } : {}),
+        signal: ctx.mcpReq.signal,
+        listTools: () => upstreamEntries(ui),
+        callTool: (srv, t, a, o) => innerCall(srv, t, a, callerMeta, o),
+      })) as never;
+    }
+    if (local?.upstream === "hide") {
+      throw new ProtocolError(INVALID_PARAMS, local.refusal?.(String(req.params.name)) ?? `Unknown tool: ${JSON.stringify(String(req.params.name).slice(0, 64))}`);
+    }
     const [s, tool] = split(req.params.name, servers(), namespace);
     // Forward the caller's _meta (tenant/principal/progressToken) so context traverses
     // the gate — without this, multi-tenant _meta dies at the gate.
