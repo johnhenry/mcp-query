@@ -583,4 +583,20 @@ describe("review fixes", () => {
     expect(p.truncated).toBe(true);
     expect(Buffer.byteLength(p.result as string)).toBeLessThanOrEqual(200);
   });
+
+  it("at most 8 of one run's calls are in the gate at once: 100 parallel calls to an approval-gated tool ask a person 8 questions, not 100", async () => {
+    const r = await rig({ up: [T("write", () => text("w"))] }, { policy: { approve: ["up.write"] }, approval: { discovery: "annotated" } });
+    const run = r.run("return await Promise.all(Array.from({ length: 100 }, () => gate.up.write({}).then(() => 1, (e) => e.code)))", { timeoutMs: 20_000 });
+    await until(() => expect(r.gate.approvals!.list()).toHaveLength(8));
+    await new Promise((x) => setTimeout(x, 300));
+    expect(r.gate.approvals!.list()).toHaveLength(8);
+    for (let n = 0; n < 100; n++) {
+      await until(() => expect(r.gate.approvals!.list().length).toBeGreaterThan(0));
+      r.gate.approvals!.resolve(r.gate.approvals!.list()[0]!.id, { action: "deny" });
+      if (n >= 99) break;
+    }
+    const p = await run;
+    expect(p.ok).toBe(true);
+    expect(r.ups.up!.calls).toHaveLength(0);
+  });
 });

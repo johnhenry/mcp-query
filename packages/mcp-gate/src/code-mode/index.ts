@@ -99,6 +99,9 @@ const TOOLS = [
   },
 ];
 
+/** Most tool calls of one run that may be in the gate (running, or waiting for a person's approval) at the same time. */
+export const MAX_INFLIGHT_CALLS = 8;
+
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const isInt = (v: unknown, min: number, max: number): v is number => typeof v === "number" && Number.isInteger(v) && v >= min && v <= max;
 
@@ -182,7 +185,28 @@ export function createCodeMode(setting: ResolvedCodeMode, hooks: CodeModeHooks):
     ctx.signal?.addEventListener("abort", onOuterAbort, { once: true });
     if (ctx.signal?.aborted) aborter.abort();
 
+    // At most MAX_INFLIGHT_CALLS of this run's calls are in the gate at once; the rest wait their turn. Without it
+    // `Promise.all` over 200 calls to an approval-gated tool puts 200 questions in front of a person at the same time.
+    let inflight = 0;
+    const waiting: Array<() => void> = [];
+    const takeSlot = async (): Promise<void> => {
+      if (inflight < MAX_INFLIGHT_CALLS) inflight++;
+      else await new Promise<void>((resolve) => waiting.push(resolve)); // the slot is handed over by freeSlot
+    };
+    const freeSlot = (): void => {
+      const next = waiting.shift();
+      if (next) next();
+      else inflight--;
+    };
     const onCall = async (server: string, tool: string, argsJson: string, seq: number): Promise<HostCallReply> => {
+      await takeSlot();
+      try {
+        return await callOne(server, tool, argsJson, seq);
+      } finally {
+        freeSlot();
+      }
+    };
+    const callOne = async (server: string, tool: string, argsJson: string, seq: number): Promise<HostCallReply> => {
       if (ended) return { ok: false, code: "cancelled", message: "the run has ended" };
       let callArgs: Record<string, unknown>;
       try {
