@@ -98,7 +98,8 @@ a call cap, output caps; a runaway loop or memory bomb must be killed and report
 
 We run QuickJS **inside** a locked-down child process, so the three layers are independent (`src/code-mode/sandbox.ts`):
 
-1. A child started with `node --permission`, allowed to read only its own script and the QuickJS packages, with no network, no child process,
+1. A child started with `node --permission`, allowed to read only its own script and the QuickJS packages (`quickjs-emscripten`,
+   `quickjs-emscripten-core`, `@jitl/quickjs-*`; not the rest of `node_modules`), with no network, no child process,
    no worker, no addon, an empty environment, a V8 heap cap, and `--disallow-code-generation-from-strings`. It is SIGKILLed at the wall-clock
    limit, on cancellation, and on any protocol violation. The gateway process never runs the program, so a loop or a memory bomb cannot stall or crash it.
 2. QuickJS inside it with a memory limit, a stack limit, and a compute budget that counts only time spent running the program (a program
@@ -109,6 +110,12 @@ We run QuickJS **inside** a locked-down child process, so the three layers are i
 Tests start real children and check each layer (`test/code-mode-sandbox.test.ts`): an endless loop (also one that swallows exceptions), a memory
 bomb, a huge allocation, runaway recursion, a stalled program, cancellation, the frozen API, no globals, the permission probe (a child under the same
 flags cannot read `/etc/passwd`, connect to a live local server, spawn a process or a worker, or see an environment variable).
+
+**This needs Node 26** (the package's `engines`; npm only warns). Node's permission model denies the network and DNS only from Node 25; Node 22 and 24
+accept `--permission` but leave the network open, and Node 20 has no such flag. A flag that is accepted but weaker than this document says must not run
+programs, so `createGate` (at startup) and the first run start a throwaway process under the same flags and check that files, child processes, workers,
+the network and DNS are all refused. If any is not, code mode refuses to start (`sandbox_unavailable`, naming what is open). It fails closed; nothing falls
+back to an unrestricted child. (Checked by hand on Node 20, 22, 24, 25 and 26 in review.)
 
 Why not Workers or a pool: a worker thread shares the process's permissions and heap, so it is not a boundary; a warm pool of children would cut the 200 ms
 but keeps a program's state next to the next one's, which we do not want. Cost accepted.
@@ -131,7 +138,8 @@ A program's call is `ctx.callTool(server, tool, args, { run })` in the gateway: 
 | Redaction | Values returned into the program are already redacted by the chain; the final result, the logs and error messages are redacted again with the gate's own rules | "redaction" (3 tests) |
 | Rate limit | Parallel calls queue behind `rateLimit.concurrency` | "the rate limiter bounds a program's parallel calls" |
 | Circuit breaker | After the threshold, calls throw `circuit_open` without touching the upstream | "the circuit breaker opens..." |
-| Audit | Every inner call has its own entry (`run: { kind, id, seq }`, principal), plus one entry for the run (`server: "gate"`, `target: "gate_execute"`, `seq: 0`) and one per search | "audit" (3 tests) |
+| Parallel calls | At most 8 of a run's calls are in the gate at once (the rest wait), so a parallel flood on an approval-gated tool asks a person 8 questions at a time, not 200 | "at most 8 of one run's calls..." |
+| Audit | Every inner call has its own entry (`run: { kind, id, seq }`, principal), plus one entry for the run (`server: "gate"`, `target: "gate_execute"`, `seq: 0`) and one per search. A program's attempt to call something it was never offered (a typo, a name-denied or hidden tool) is audited too, as `denied` with the run id (it counts toward `maxCalls`) | "audit" (3 tests) |
 | Name resolution | Server and tool names are those of the upstream (`gate.a.x`, brackets for names that are not identifiers), with `namespace: false` too | "tool names resolve as they do for a direct call", "names that are not identifiers" |
 | Limits | maxCalls, wall clock, compute, memory, result/log/source/call-result size, concurrent runs | "limits, through the gate" |
 
