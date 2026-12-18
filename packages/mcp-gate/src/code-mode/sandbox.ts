@@ -51,11 +51,12 @@ const READY_TIMEOUT_MS = 15_000;
 const MAX_ARGS_BYTES = 1_000_000;
 
 /** Is the optional dependency installed? Returns the entry file it resolves to, or why not. */
-export async function locateQuickJs(): Promise<{ ok: true; entry: string } | { ok: false; reason: string }> {
+export async function locateQuickJs(): Promise<{ ok: true; entry: string; linked: string } | { ok: false; reason: string }> {
   try {
     const { createRequire } = await import("node:module");
     const { realpathSync } = await import("node:fs");
-    return { ok: true, entry: realpathSync(createRequire(HERE).resolve("quickjs-emscripten")) };
+    const resolved = createRequire(HERE).resolve("quickjs-emscripten");
+    return { ok: true, entry: realpathSync(resolved), linked: await unresolvedEntry(resolved) };
   } catch {
     return { ok: false, reason: "the optional dependency `quickjs-emscripten` is not installed (npm install quickjs-emscripten)" };
   }
@@ -65,27 +66,65 @@ export async function locateQuickJs(): Promise<{ ok: true; entry: string } | { o
 const QUICKJS_PACKAGE = /^(quickjs-emscripten|quickjs-emscripten-core)$/;
 const QUICKJS_SCOPED = /^quickjs-[a-z0-9-]+$/;
 
+/**
+ * Where the module resolver walks to reach `quickjs-emscripten` from this file, WITHOUT following links: `require.resolve` returns the real
+ * path, but under pnpm `node_modules/quickjs-emscripten` is a link and the permission check is made on the path as walked.
+ */
+async function unresolvedEntry(real: string): Promise<string> {
+  const { existsSync } = await import("node:fs");
+  const { fileURLToPath } = await import("node:url");
+  const path = await import("node:path");
+  for (let dir = path.dirname(fileURLToPath(HERE)); ; dir = path.dirname(dir)) {
+    const candidate = path.join(dir, "node_modules", "quickjs-emscripten");
+    if (existsSync(candidate)) return path.join(candidate, "x"); // a file-shaped path inside it, so `readRoots` finds the node_modules above it
+    if (path.dirname(dir) === dir) return real;
+  }
+}
+
 /** The directories the child may read: its own script, and the QuickJS packages (not the rest of the nearest node_modules). */
-async function readRoots(entry: string): Promise<string[]> {
+async function readRoots(entries: string[]): Promise<string[]> {
   const { fileURLToPath } = await import("node:url");
   const { readdirSync, realpathSync, statSync } = await import("node:fs");
   const path = await import("node:path");
   const roots = new Set<string>([fileURLToPath(new URL(`./sandbox-child.${CHILD_EXT}`, HERE))]);
   const marker = `${path.sep}node_modules${path.sep}`;
-  const at = entry.lastIndexOf(marker);
-  if (at >= 0) {
-    const nm = entry.slice(0, at + marker.length - 1);
+  const nmOf = (p: string): string | undefined => {
+    const at = p.lastIndexOf(marker);
+    return at >= 0 ? p.slice(0, at + marker.length - 1) : undefined;
+  };
+  const seen = new Set<string>();
+  // The QuickJS packages in one node_modules. A package found there may keep ITS dependencies in another node_modules
+  // (pnpm's `.pnpm/<name>/node_modules`), so each one's own node_modules is searched too, and nothing else is.
+  const scan = (nm: string): void => {
+    if (seen.has(nm)) return;
+    seen.add(nm);
     const add = (d: string): void => {
       try {
-        if (statSync(d).isDirectory()) roots.add(realpathSync(d)); // a symlinked package (pnpm): allow what the link resolves to
+        if (!statSync(d).isDirectory()) return;
+        roots.add(d); // the path the resolver walks (a link under pnpm: the permission check sees it as written)
+        const real = realpathSync(d);
+        roots.add(real); // and what it resolves to
+        const next = nmOf(real);
+        if (next) scan(next);
       } catch {
         /* a dangling link, or not there */
       }
     };
-    for (const name of readdirSync(nm)) {
+    let names: string[] = [];
+    try {
+      names = readdirSync(nm);
+    } catch {
+      return;
+    }
+    for (const name of names) {
       if (QUICKJS_PACKAGE.test(name)) add(path.join(nm, name));
       else if (name === "@jitl") for (const n of readdirSync(path.join(nm, name))) if (QUICKJS_SCOPED.test(n)) add(path.join(nm, name, n));
     }
+  };
+  // The real location AND the path the module resolver walks (they differ under pnpm).
+  for (const entry of new Set(entries)) {
+    const nm = nmOf(entry);
+    if (nm) scan(nm);
   }
   return [...roots];
 }
@@ -95,7 +134,7 @@ export async function sandboxExecArgv(heapMb = 128): Promise<{ script: string; e
   const found = await locateQuickJs();
   if (!found.ok) throw new SandboxUnavailableError(found.reason);
   const { fileURLToPath } = await import("node:url");
-  const roots = await readRoots(found.entry);
+  const roots = await readRoots([found.entry, found.linked]);
   return {
     script: fileURLToPath(new URL(`./sandbox-child.${CHILD_EXT}`, HERE)),
     execArgv: ["--permission", ...roots.map((r) => `--allow-fs-read=${r}`), `--max-old-space-size=${heapMb}`, "--disallow-code-generation-from-strings"],
@@ -213,7 +252,11 @@ export async function runInSandbox(run: SandboxRun): Promise<SandboxOutcome> {
 
     child.on("error", (e) => end({ code: "sandbox_unavailable", message: `the sandbox process failed: ${e.message}` }));
     child.on("exit", (code, signal) =>
-      end({ code: "sandbox_crashed", message: `the sandbox process ended unexpectedly (${signal ?? `exit ${code}`}); the program may have used more memory than the sandbox allows` }),
+      end(
+        started
+          ? { code: "sandbox_crashed", message: `the sandbox process ended unexpectedly (${signal ?? `exit ${code}`}); the program may have used more memory than the sandbox allows` }
+          : { code: "sandbox_unavailable", message: `the sandbox process could not start (${signal ?? `exit ${code}`}): check that quickjs-emscripten is installed next to the gate and readable, and that this Node supports \`--permission\`` },
+      ),
     );
 
     child.on("message", (raw: unknown) => {

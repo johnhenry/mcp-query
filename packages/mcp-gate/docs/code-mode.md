@@ -183,7 +183,7 @@ What it does **not** protect against:
 - **Tool results are untrusted.** Text in a result can try to steer the model; the sandbox only keeps it from being executed. It is returned as data,
   flagged `untrusted: true`.
 - **Do not bundle the gate** if you use code mode: the sandbox child is a file next to the module and must be readable on disk.
-- Verified on Linux with the npm layout (`node_modules` with hoisted packages). Other layouts (pnpm links, Windows) are untested.
+- Verified on Linux with the npm layout (hoisted `node_modules`, installed from the packed tarballs and run from an unrelated directory) and the pnpm 9 layout (links into `.pnpm`; the child is allowed the link paths and their targets, and each QuickJS package's own dependencies, nothing else). Windows and Yarn PnP are untested.
 
 ## Compatibility
 
