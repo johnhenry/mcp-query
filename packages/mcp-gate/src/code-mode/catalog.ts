@@ -29,6 +29,8 @@ const tokens = (s: string): string[] =>
     .split(/[^a-z0-9]+/)
     .filter(Boolean);
 
+const MAX_RANKED_DESCRIPTION = 2000;
+
 const propertyNames = (schema: unknown): string[] =>
   typeof schema === "object" && schema !== null && typeof (schema as { properties?: unknown }).properties === "object" && (schema as { properties?: unknown }).properties !== null
     ? Object.keys((schema as { properties: Record<string, unknown> }).properties)
@@ -43,8 +45,9 @@ export function scoreEntry(e: CatalogEntry, query: string): number {
   const nameTokens = tokens(e.name);
   const nameLower = e.name.toLowerCase();
   const serverTokens = tokens(e.server);
-  const descTokens = tokens(e.tool.description ?? "");
-  const propTokens = propertyNames(e.tool.inputSchema).flatMap(tokens);
+  // Only the start of a description is ranked: an upstream's multi-megabyte description must not make every search slow.
+  const descTokens = tokens((e.tool.description ?? "").slice(0, MAX_RANKED_DESCRIPTION)).slice(0, 400);
+  const propTokens = propertyNames(e.tool.inputSchema).slice(0, 200).flatMap(tokens);
   let total = 0;
   let matched = 0;
   for (const t of q) {
@@ -67,6 +70,9 @@ const firstSentence = (text: string | undefined, max = 90): string => {
   return oneLine(end > 0 ? t.slice(0, end + 1) : t, max);
 };
 
+/** A server name as it appears in a `//` line or a sentence: one line, so a name with a newline cannot start a line of its own. */
+const label = (name: string): string => name.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ");
+
 const plural = (n: number, word: string) => `${n} ${n === 1 ? word : word.endsWith("ch") ? `${word}es` : `${word}s`}`;
 
 /** `gate.server.tool` as written in code: dot access when both are identifiers, brackets otherwise. */
@@ -80,7 +86,7 @@ function overview(entries: CatalogEntry[]): string {
   for (const e of entries) by.set(e.server, (by.get(e.server) ?? 0) + 1);
   if (!by.size) return "No tools are available.";
   return [
-    `${plural(entries.length, "tool")} on ${plural(by.size, "server")}: ${[...by].map(([s, n]) => `${s} (${n})`).join(", ")}.`,
+    `${plural(entries.length, "tool")} on ${plural(by.size, "server")}: ${[...by].map(([s, n]) => `${label(s)} (${n})`).join(", ")}.`,
     "Search with { query } for signatures (add { server } to narrow), or browse one server with { server }.",
   ].join("\n");
 }
@@ -119,7 +125,7 @@ function declare(list: CatalogEntry[], o: SearchOptions): { text: string; shown:
 export function searchCatalog(entries: CatalogEntry[], o: SearchOptions): string {
   const servers = [...new Set(entries.map((e) => e.server))];
   if (o.server !== undefined && !servers.includes(o.server)) {
-    return `No server named ${JSON.stringify(o.server)}. Servers: ${servers.join(", ") || "none"}.`;
+    return `No server named ${JSON.stringify(o.server)}. Servers: ${servers.map(label).join(", ") || "none"}.`;
   }
   const pool = o.server === undefined ? entries : entries.filter((e) => e.server === o.server);
   const q = (o.query ?? "").trim();
@@ -127,14 +133,14 @@ export function searchCatalog(entries: CatalogEntry[], o: SearchOptions): string
 
   let ranked: CatalogEntry[];
   if (q) {
-    ranked = pool
-      .map((e) => ({ e, s: scoreEntry(e, q) }))
+    const scored = pool.map((e) => ({ e, s: scoreEntry(e, q) }));
+    ranked = scored
       .filter((x) => x.s > 0)
       .sort((a, b) => b.s - a.s || (a.e.server < b.e.server ? -1 : a.e.server > b.e.server ? 1 : a.e.name < b.e.name ? -1 : 1))
       .map((x) => x.e);
     // A query that is exactly one tool's name (or `server.tool`) means that tool; the looser matches are noise.
-    if (ranked.length > 1 && pool.some((e) => scoreEntry(e, q) >= 1000)) ranked = ranked.filter((e) => scoreEntry(e, q) >= 1000);
-    if (!ranked.length) return `No tools match ${JSON.stringify(q)}${o.server ? ` on ${o.server}` : ""}. Try other or fewer words, or browse a server with { server }. Servers: ${servers.join(", ")}.`;
+    if (ranked.length > 1 && scored.some((x) => x.s >= 1000)) ranked = scored.filter((x) => x.s >= 1000).map((x) => x.e);
+    if (!ranked.length) return `No tools match ${JSON.stringify(q)}${o.server ? ` on ${label(o.server)}` : ""}. Try other or fewer words, or browse a server with { server }. Servers: ${servers.map(label).join(", ")}.`;
   } else {
     ranked = [...pool].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   }
@@ -155,7 +161,7 @@ export function searchCatalog(entries: CatalogEntry[], o: SearchOptions): string
   const last = o.offset + shown;
   const counts = new Map<string, number>();
   for (const e of ranked) counts.set(e.server, (counts.get(e.server) ?? 0) + 1);
-  const head = `// ${q ? `${plural(ranked.length, "match")} for ${JSON.stringify(q)}` : `${plural(ranked.length, "tool")} on ${o.server}`}${counts.size > 1 ? ` (${[...counts].map(([s, n]) => `${s}: ${n}`).join(", ")})` : ""}; showing ${first}-${last}.`;
+  const head = `// ${q ? `${plural(ranked.length, "match")} for ${JSON.stringify(q)}` : `${plural(ranked.length, "tool")} on ${label(o.server ?? "")}`}${counts.size > 1 ? ` (${[...counts].map(([s, n]) => `${label(s)}: ${n}`).join(", ")})` : ""}; showing ${first}-${last}.`;
   const more = last < ranked.length ? `\n// ${ranked.length - last} more: pass { offset: ${last} }, or narrow the query.` : "";
   const how = detail === "brief" ? "\n// Add { detail: \"full\" } for signatures." : "";
   return `${head}\n${body}${more}${how}`;
