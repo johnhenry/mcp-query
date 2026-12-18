@@ -12,6 +12,9 @@ import { captureSurface } from "./builtin-skills.baseline.js";
 
 vi.setConfig({ testTimeout: 60_000 });
 
+// Starting a sandbox process takes a moment, more on a busy machine: wait for conditions generously.
+const until = (f: () => void) => vi.waitFor(f, { timeout: 20_000, interval: 25 });
+
 const closers: Array<() => Promise<unknown>> = [];
 afterEach(async () => {
   while (closers.length) await closers.pop()!().catch(() => {});
@@ -313,7 +316,7 @@ describe("code mode is not a bypass: every call goes through the chain", () => {
     it("the run waits on the approval broker; the request names the run; approving lets that one call through", async () => {
       const r = await rig(tools(), cfg());
       const running = r.run("const w = await gate.up.write({ x: 1 }); return w");
-      await vi.waitFor(() => expect(r.gate.approvals!.list()).toHaveLength(1));
+      await until(() => expect(r.gate.approvals!.list()).toHaveLength(1));
       const pending = r.gate.approvals!.list()[0]!;
       const req = (pending.payload as { request: { server: string; target: string; args: unknown; context: { run: { kind: string; id: string; seq: number } } } }).request;
       expect([req.server, req.target, req.args]).toEqual(["up", "write", { x: 1 }]);
@@ -350,10 +353,10 @@ describe("code mode is not a bypass: every call goes through the chain", () => {
     it("when the run ends, its pending approval is withdrawn: a late approval cannot run the tool", async () => {
       const r = await rig(tools(), cfg());
       const running = r.run("return await gate.up.write({})", { timeoutMs: 1000 });
-      await vi.waitFor(() => expect(r.gate.approvals!.list()).toHaveLength(1));
+      await until(() => expect(r.gate.approvals!.list()).toHaveLength(1));
       const id = r.gate.approvals!.list()[0]!.id;
       expect((await running).error?.code).toBe("timeout");
-      await vi.waitFor(() => expect(r.gate.approvals!.list()).toHaveLength(0)); // withdrawn, the person is not asked about a dead run
+      await until(() => expect(r.gate.approvals!.list()).toHaveLength(0)); // withdrawn, the person is not asked about a dead run
       r.gate.approvals!.resolve(id, { action: "approve" }); // too late: nothing happens
       await new Promise((res) => setTimeout(res, 150));
       expect(r.ups.up!.calls).toEqual([]);
@@ -377,7 +380,7 @@ describe("code mode is not a bypass: every call goes through the chain", () => {
     it("a call waiting for approval does not stop another call in the same program that needs none", async () => {
       const r = await rig(tools(), cfg());
       const running = r.run("const [w, rd] = await Promise.allSettled([gate.up.write({}), gate.up.read({})]); return [w.status, rd.value]", { timeoutMs: 20_000 });
-      await vi.waitFor(() => expect(r.gate.approvals!.list()).toHaveLength(1));
+      await until(() => expect(r.gate.approvals!.list()).toHaveLength(1));
       expect(r.ups.up!.calls.map((c) => c.name)).toEqual(["read"]);
       r.gate.approvals!.resolve(r.gate.approvals!.list()[0]!.id, { action: "deny", reason: "no" });
       expect((await running).result).toEqual(["rejected", "r"]);
@@ -529,7 +532,7 @@ describe("limits, through the gate", () => {
   it("only maxConcurrentRuns programs run at once; the next is refused with `busy`, not queued", async () => {
     const r = await rig({ up: [T("slow", async () => (await new Promise((res) => setTimeout(res, 800)), text("ok")))] }, { codeMode: { limits: { maxConcurrentRuns: 1 } } });
     const first = r.run("return await gate.up.slow({})");
-    await vi.waitFor(() => expect(r.ups.up!.calls.length).toBe(1));
+    await until(() => expect(r.ups.up!.calls.length).toBe(1));
     expect((await r.run("return 1")).error?.code).toBe("busy");
     expect((await first).ok).toBe(true);
     expect((await r.run("return 1")).ok).toBe(true);
@@ -539,10 +542,10 @@ describe("limits, through the gate", () => {
     const r = await rig({ up: [T("slow", async () => (await new Promise((res) => setTimeout(res, 5000)), text("ok")))] });
     const ac = new AbortController();
     const running = r.consumer.callTool({ name: "gate_execute", arguments: { code: "return await gate.up.slow({})" } }, { signal: ac.signal });
-    await vi.waitFor(() => expect(r.ups.up!.calls.length).toBe(1));
+    await until(() => expect(r.ups.up!.calls.length).toBe(1));
     ac.abort();
     await expect(running).rejects.toBeTruthy();
-    await vi.waitFor(() => expect(r.audit.find((e) => e.target === "gate_execute")?.error).toMatch(/cancelled/));
+    await until(() => expect(r.audit.find((e) => e.target === "gate_execute")?.error).toMatch(/cancelled/));
   });
 });
 

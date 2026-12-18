@@ -14,6 +14,9 @@ import { skillRig, type SkillRig } from "./helpers/skillScenario.js";
 
 vi.setConfig({ testTimeout: 60_000 });
 
+// Starting a sandbox process takes a moment, more on a busy machine: wait for conditions generously.
+const until = (f: () => void) => vi.waitFor(f, { timeout: 20_000, interval: 25 });
+
 const SKILL_PATH = fileURLToPath(new URL("../skills/gate-code-mode/SKILL.md", import.meta.url));
 const skill = readFileSync(SKILL_PATH, "utf8");
 const blocks = [...skill.matchAll(/```(\w*)\n([\s\S]*?)```/g)].map((m) => ({ lang: m[1]!, body: m[2]!.replace(/\n$/, "") }));
@@ -28,7 +31,7 @@ afterEach(async () => {
   while (rigs.length) await rigs.pop()!.close().catch(() => {});
 });
 const poll = async (r: SkillRig) => {
-  await vi.waitFor(() => expect(r.pending().length).toBeGreaterThan(0));
+  await until(() => expect(r.pending().length).toBeGreaterThan(0));
 };
 
 describe("every example in the skill is what the gate really does", () => {
@@ -74,7 +77,7 @@ describe("every example in the skill is what the gate really does", () => {
     await poll(r);
     expect(r.pending()).toHaveLength(1);
     expect(JSON.parse(await running).error.code).toBe("timeout");
-    await vi.waitFor(() => expect(r.pending()).toHaveLength(0));
+    await until(() => expect(r.pending()).toHaveLength(0));
     const again = r.execute('return await gate.tracker.comment_issue({ repo: "acme/app", id: 101, body: "x" })');
     await poll(r);
     r.approve("approve");
