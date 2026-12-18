@@ -16,7 +16,7 @@ import type { ApprovalRequest } from "../config.js";
 import { redactValue, type RedactRule } from "../redact.js";
 import { accessPath, searchCatalog, type CatalogEntry } from "./catalog.js";
 import type { ResolvedCodeMode } from "./config.js";
-import { locateQuickJs, runInSandbox, SandboxUnavailableError, type HostCallReply, type SandboxOutcome } from "./sandbox.js";
+import { locateQuickJs, runInSandbox, verifySandboxSupport, SandboxUnavailableError, type HostCallReply, type SandboxOutcome } from "./sandbox.js";
 
 export const SEARCH_TOOL = "gate_search_api";
 export const EXECUTE_TOOL = "gate_execute";
@@ -24,7 +24,7 @@ export const EXECUTE_TOOL = "gate_execute";
 export const CODE_MODE_SERVER = "gate";
 
 export { resolveCodeMode, CODE_MODE_DEFAULTS, type CodeModeConfig, type CodeModeLimits, type CodeModeSetting } from "./config.js";
-export { SandboxUnavailableError, locateQuickJs } from "./sandbox.js";
+export { SandboxUnavailableError, locateQuickJs, verifySandboxSupport } from "./sandbox.js";
 export { schemaToTs, toolDeclaration } from "./dts.js";
 
 export interface CodeModeHooks {
@@ -55,6 +55,7 @@ export async function assertCodeModeAvailable(): Promise<void> {
   if (!found.ok) {
     throw new SandboxUnavailableError(`codeMode needs the optional dependency "quickjs-emscripten", which is not installed. Install it next to @johnhenry/mcp-gate (npm install quickjs-emscripten) or turn codeMode off.`);
   }
+  await verifySandboxSupport(); // fail closed at startup on a Node whose permission model is weaker than the docs say
 }
 
 const SEARCH_DESCRIPTION =

@@ -59,7 +59,11 @@ export async function locateQuickJs(): Promise<{ ok: true; entry: string } | { o
   }
 }
 
-/** The directories the child may read: its own script, and the QuickJS packages (the nearest node_modules and what its symlinks point at). */
+/** The packages QuickJS is made of: `quickjs-emscripten`, `quickjs-emscripten-core` and the `@jitl/quickjs-*` variants (they hold the .wasm files). */
+const QUICKJS_PACKAGE = /^(quickjs-emscripten|quickjs-emscripten-core)$/;
+const QUICKJS_SCOPED = /^quickjs-[a-z0-9-]+$/;
+
+/** The directories the child may read: its own script, and the QuickJS packages (not the rest of the nearest node_modules). */
 async function readRoots(entry: string): Promise<string[]> {
   const { fileURLToPath } = await import("node:url");
   const { readdirSync, realpathSync, statSync } = await import("node:fs");
@@ -69,18 +73,16 @@ async function readRoots(entry: string): Promise<string[]> {
   const at = entry.lastIndexOf(marker);
   if (at >= 0) {
     const nm = entry.slice(0, at + marker.length - 1);
-    roots.add(nm);
-    // A layout that links packages from elsewhere (pnpm): allow what each link resolves to, and nothing more.
-    for (const name of readdirSync(nm)) {
-      if (name.startsWith(".")) continue;
-      const dirs = name.startsWith("@") ? readdirSync(path.join(nm, name)).map((n) => path.join(nm, name, n)) : [path.join(nm, name)];
-      for (const d of dirs) {
-        try {
-          if (statSync(d).isDirectory()) roots.add(realpathSync(d));
-        } catch {
-          /* a dangling link */
-        }
+    const add = (d: string): void => {
+      try {
+        if (statSync(d).isDirectory()) roots.add(realpathSync(d)); // a symlinked package (pnpm): allow what the link resolves to
+      } catch {
+        /* a dangling link, or not there */
       }
+    };
+    for (const name of readdirSync(nm)) {
+      if (QUICKJS_PACKAGE.test(name)) add(path.join(nm, name));
+      else if (name === "@jitl") for (const n of readdirSync(path.join(nm, name))) if (QUICKJS_SCOPED.test(n)) add(path.join(nm, name, n));
     }
   }
   return [...roots];
@@ -106,6 +108,52 @@ export const SANDBOX_FORK_OPTIONS = {
   cwd: "/",
 } as const satisfies Pick<ForkOptions, "env" | "stdio" | "serialization" | "cwd">;
 
+// What the permission flag must deny for the sandbox's outer wall to mean what the docs say. Run once per process, under the
+// SAME flags (minus the script and QuickJS roots) as the real child, because Node's permission model has grown over versions:
+// `--permission` does not exist before Node 22.13 (a bad option: the child could never start), and Node 22 and 24 accept it
+// but do not restrict the network or DNS at all (that arrived with Node 25). A flag that is accepted but weaker than
+// documented must not run programs, so this checks the behaviour, not a version number.
+const SELF_TEST = `
+const out = {};
+const t = (k, f) => { try { f(); out[k] = "ALLOWED"; } catch (e) { out[k] = e && e.code; } };
+t("fs", () => require("node:fs").readFileSync("/etc/passwd"));
+t("spawn", () => require("node:child_process").execFileSync("true"));
+t("worker", () => new (require("node:worker_threads").Worker)("1", { eval: true }));
+const s = require("node:net").connect(9, "127.0.0.1");
+s.on("error", (e) => { out.net = e && e.code; s.destroy(); require("node:dns").lookup("localhost", (err) => { out.dns = err && err.code; process.stdout.write(JSON.stringify(out)); process.exit(0); }); });
+s.on("connect", () => { out.net = "ALLOWED"; process.stdout.write(JSON.stringify(out)); process.exit(0); });
+`;
+let verified: Promise<void> | undefined;
+
+/** Throws `SandboxUnavailableError` unless this Node enforces the restrictions the sandbox relies on. Cached once it passes. */
+export function verifySandboxSupport(): Promise<void> {
+  if (!verified) {
+    verified = checkSupport().catch((e: unknown) => {
+      verified = undefined; // a failure is not cached: a later attempt tries again
+      throw e;
+    });
+  }
+  return verified;
+}
+
+async function checkSupport(): Promise<void> {
+  const { execFile } = await import("node:child_process");
+  const unavailable = (why: string) => new SandboxUnavailableError(`code mode needs Node 26 or newer, whose permission model denies files, processes, workers, network and DNS to the sandbox process (this is Node ${process.versions.node}): ${why}`);
+  const out = await new Promise<string>((resolve, reject) =>
+    execFile(process.execPath, ["--permission", "-e", SELF_TEST], { env: {}, cwd: "/", timeout: 15_000, maxBuffer: 65_536 }, (err, stdout, stderr) =>
+      err ? reject(unavailable(`the self-test could not run (${String(stderr || err.message).trim().split("\n")[0]?.slice(0, 200)})`)) : resolve(stdout),
+    ),
+  );
+  let r: Record<string, unknown>;
+  try {
+    r = JSON.parse(out) as Record<string, unknown>;
+  } catch {
+    throw unavailable("the self-test gave no answer");
+  }
+  const open = ["fs", "spawn", "worker", "net", "dns"].filter((k) => r[k] !== "ERR_ACCESS_DENIED");
+  if (open.length) throw unavailable(`it does not deny: ${open.join(", ")}`);
+}
+
 export class SandboxUnavailableError extends Error {
   readonly code = "sandbox_unavailable";
   constructor(message: string) {
@@ -119,6 +167,7 @@ const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "obj
 /** Run one program. Never throws for anything the program does; resolves with an outcome that says what happened. */
 export async function runInSandbox(run: SandboxRun): Promise<SandboxOutcome> {
   const { fork } = await import("node:child_process");
+  await verifySandboxSupport();
   const { script, execArgv } = await sandboxExecArgv();
   const { limits } = run;
   const t0 = Date.now();

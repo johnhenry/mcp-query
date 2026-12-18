@@ -283,3 +283,19 @@ describe("the child process's own permissions (what a breakout of the engine wou
     }
   });
 });
+
+describe("what the child may read, and where it may run", () => {
+  it("is allowed the QuickJS packages and its own script only, never a whole node_modules", async () => {
+    const { execArgv } = await sandboxExecArgv();
+    const roots = execArgv.filter((a) => a.startsWith("--allow-fs-read=")).map((a) => a.slice("--allow-fs-read=".length));
+    expect(roots.length).toBeGreaterThan(1);
+    for (const r of roots) expect(r, r).toMatch(/sandbox-child\.(ts|js)$|[/\\](quickjs-emscripten|quickjs-emscripten-core|quickjs-[a-z0-9-]+)$/);
+    expect(execArgv).toContain("--permission");
+    expect(execArgv.some((a) => a.startsWith("--allow-net") || a.startsWith("--allow-child") || a.startsWith("--allow-worker") || a.startsWith("--allow-addons") || a.startsWith("--allow-wasi") || a.startsWith("--allow-fs-write"))).toBe(false);
+  });
+
+  it("this Node enforces the permission model the sandbox relies on (the gate refuses to run programs on one that does not)", async () => {
+    const { verifySandboxSupport } = await import("../src/code-mode/sandbox.js");
+    await expect(verifySandboxSupport()).resolves.toBeUndefined();
+  });
+});
