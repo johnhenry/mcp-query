@@ -381,7 +381,8 @@ describe("code mode is not a bypass: every call goes through the chain", () => {
       const r = await rig(tools(), cfg());
       const running = r.run("const [w, rd] = await Promise.allSettled([gate.up.write({}), gate.up.read({})]); return [w.status, rd.value]", { timeoutMs: 20_000 });
       await until(() => expect(r.gate.approvals!.list()).toHaveLength(1));
-      expect(r.ups.up!.calls.map((c) => c.name)).toEqual(["read"]);
+      // The two calls are issued together: the approval can be pending before the read has reached the upstream, so wait for it.
+      await until(() => expect(r.ups.up!.calls.map((c) => c.name)).toEqual(["read"]));
       r.gate.approvals!.resolve(r.gate.approvals!.list()[0]!.id, { action: "deny", reason: "no" });
       expect((await running).result).toEqual(["rejected", "r"]);
     });
