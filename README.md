@@ -252,7 +252,8 @@ emits a `dist/` for publishing.
 
 ## Status
 
-`main` is pre-2026-07-28: `mcp-query` is at `0.0.1`, `latest` on npm. The gate /
+`mcp-query` on `main` is what `latest` on npm is released from (MCP 2025-11-25 by default,
+opt-in 2026-07-28, v2 SDK). The gate /
 contract / lint / docs / bench / record packages and the inspector are MVPs
 (`private`) tracking it. See each package's README for specifics, and the note
 above for what's landing next.

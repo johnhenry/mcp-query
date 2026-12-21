@@ -34,18 +34,19 @@ extension wire shapes. They work on legacy connections with any SDK and on
 2026-07-28 connections with `@modelcontextprotocol/client` >= 2.3.0 (status is
 poll-only on the modern era); see [Tasks and SDK versions](#tasks-and-sdk-versions).
 
-> Status: **published, working reference implementation.** `main` is pre-2026-07-28:
-> this package is at `0.0.1`, the `latest` tag on npm, and speaks MCP 2025-11-25 (v1)
-> only, on top of the official `@modelcontextprotocol/sdk@^1.29.0`. `tsc --noEmit` is
+> Status: **published, working reference implementation.** `main` is what the `latest`
+> tag on npm is released from. It speaks MCP 2025-11-25 (v1) by default and 2026-07-28
+> where you opt in, on top of the official v2 SDK (`@modelcontextprotocol/client` and
+> `@modelcontextprotocol/server`, `^2.0.0`, as peer dependencies). `tsc --noEmit` is
 > clean and the full vitest suite passes (`npm test` for the current count), including
 > end-to-end coverage of the cache, multiplexing, protocol-driven invalidation, dynamic
 > registration, reconnect, the human-in-the-loop broker, and Inspector-style tooling
 > (message log, manual sampling, auth recorder, CLI) — all driven against a *real* SDK
 > server over an in-memory transport, with the codegen CLI verified against the live
-> `@modelcontextprotocol/server-everything`. A preview build with the 2026-07-28
-> migration (v2 SDK, dual-era support, `versions` negotiation) is in progress on
-> [PR #17](https://github.com/johnhenry/mcp-query/pull/17), held until the spec
-> finalizes on the 28th — try it via the `rc` dist-tag: `npm install @johnhenry/mcp-query@rc`.
+> `@modelcontextprotocol/server-everything`. The 2026-07-28 migration (v2 SDK, dual-era
+> support, `versions` negotiation) was merged in
+> [PR #17](https://github.com/johnhenry/mcp-query/pull/17) and is in every published
+> version of `@johnhenry/mcp-query`; there is no `rc` dist-tag.
 > See [Supported protocol versions](#supported-protocol-versions) below.
 
 ## Install
@@ -54,20 +55,18 @@ poll-only on the modern era); see [Tasks and SDK versions](#tasks-and-sdk-versio
 npm install @johnhenry/mcp-query
 ```
 
-This installs `latest` (`0.0.1`), which speaks MCP 2025-11-25 (v1) only. To preview
-the in-progress 2026-07-28 migration ahead of its release, install the `rc` tag instead:
-`npm install @johnhenry/mcp-query@rc`.
+This installs `latest`, which speaks MCP 2025-11-25 (v1) by default and 2026-07-28 where
+you opt in with `versions`. `@modelcontextprotocol/client` and `@modelcontextprotocol/server`
+(`^2.0.0`) are peer dependencies.
 
 ## Supported protocol versions
 
 | npm tag | Version | Protocol | SDK |
 |---|---|---|---|
-| `latest` (default, this branch) | `0.0.1` | MCP 2025-11-25 only | `@modelcontextprotocol/sdk@^1.29.0` (v1) |
-| `rc` | `0.1.0-rc.1` | MCP 2025-11-25 + opt-in 2026-07-28 | v2 SDK, dual-era |
+| `latest` (default, this branch) | every published version | MCP 2025-11-25 + opt-in 2026-07-28 | v2 SDK (`@modelcontextprotocol/client` and `@modelcontextprotocol/server`), dual-era |
 
-The `rc` preview (built from [PR #17](https://github.com/johnhenry/mcp-query/pull/17),
-not yet merged to `main`) adds opt-in support for the finalized 2026-07-28 revision via
-an additive `versions` list:
+`latest` is the only dist-tag. Support for the finalized 2026-07-28 revision is opt-in,
+via an additive `versions` list:
 
 ```ts
 new MCPClient({ servers, versions: ["2026-07-28", "2025-11-25"] })
@@ -75,8 +74,8 @@ new MCPClient({ servers, versions: ["2026-07-28", "2025-11-25"] })
 
 This probes each server with `server/discover`, speaks 2026-07-28 where the server
 offers it, and falls back losslessly to 2025-11-25 (v1) otherwise; a modern-only list
-pins (no fallback). Unconfigured connections — and everything installed from `latest`
-today — keep speaking 2025-11-25 byte-for-byte, no probe.
+pins (no fallback). Unconfigured connections keep speaking 2025-11-25 byte-for-byte, no
+probe.
 
 ## Browser
 
