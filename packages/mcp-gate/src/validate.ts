@@ -4,6 +4,7 @@
 // Every error names the offending key/upstream and lists what would have been valid.
 
 import type { GateConfig } from "./config.js";
+import { CODE_MODE_BOUNDS, CODE_MODE_LIMIT_KEYS } from "./code-mode/config.js";
 
 const UPSTREAM_SHAPES =
   'a transport factory { transport: () => Transport, maxRetries?, retryDelay?, lazy?, idleMs?, versions?, versionNegotiation? }, a stdio spec { command, args?, env? }, or a Streamable HTTP spec { url, headers?, getToken?, auth? }';
@@ -259,19 +260,41 @@ function validateRedact(redact: unknown): void {
   });
 }
 
+function validateCodeMode(v: unknown): void {
+  const modes = '"both" or "only"';
+  if (typeof v === "boolean") return;
+  if (typeof v === "string") {
+    if (v !== "both" && v !== "only") fail(`"codeMode" must be a boolean, ${modes}, or { mode?, limits? } (got ${JSON.stringify(v)})`);
+    return;
+  }
+  if (!isRecord(v)) fail(`"codeMode" must be a boolean, ${modes}, or { mode?, limits? } (got ${typeOf(v)})`);
+  checkKeys(v, ["mode", "limits"], "codeMode");
+  if (v.mode !== undefined && v.mode !== "both" && v.mode !== "only") fail(`"mode" in codeMode must be ${modes} (got ${JSON.stringify(v.mode)})`);
+  if (v.limits === undefined) return;
+  if (!isRecord(v.limits)) fail(`"limits" in codeMode must be an object (got ${typeOf(v.limits)})`);
+  checkKeys(v.limits, CODE_MODE_LIMIT_KEYS, "codeMode.limits");
+  for (const k of CODE_MODE_LIMIT_KEYS) {
+    const n = v.limits[k];
+    if (n === undefined) continue;
+    const [lo, hi] = CODE_MODE_BOUNDS[k];
+    if (typeof n !== "number" || !Number.isInteger(n) || n < lo || n > hi) fail(`"${k}" in codeMode.limits must be an integer from ${lo} to ${hi} (got ${JSON.stringify(n)})`);
+  }
+}
+
 /**
  * Validate a GateConfig-shaped value, throwing on unknown/typo'd keys, malformed
  * upstreams, and wrong basic types. Called by createGate before anything connects.
  */
 export function validateGateConfig(config: unknown): asserts config is GateConfig {
   if (!isRecord(config)) fail(`expected a GateConfig object (got ${typeOf(config)})`);
-  checkKeys(config, ["upstreams", "policy", "approval", "redact", "rateLimit", "circuitBreaker", "namespace", "builtinSkills", "audit", "clientInfo", "partitionFrom", "inboundAuth", "interactions", "interactionTimeoutMs", "urlElicitation", "answerPolicy", "extensions", "card", "experimental"], "GateConfig");
+  checkKeys(config, ["upstreams", "policy", "approval", "redact", "rateLimit", "circuitBreaker", "namespace", "builtinSkills", "codeMode", "audit", "clientInfo", "partitionFrom", "inboundAuth", "interactions", "interactionTimeoutMs", "urlElicitation", "answerPolicy", "extensions", "card", "experimental"], "GateConfig");
 
   if (config.upstreams === undefined) fail(`missing required key "upstreams"`);
   if (!isRecord(config.upstreams)) fail(`"upstreams" must be an object of name → upstream (got ${typeOf(config.upstreams)})`);
   for (const [name, up] of Object.entries(config.upstreams)) validateGateUpstream(name, up);
 
   checkType(config, "builtinSkills", "a boolean", aBoolean, "GateConfig");
+  if (config.codeMode !== undefined) validateCodeMode(config.codeMode);
   if (config.policy !== undefined) validatePolicy(config.policy);
   if (config.approval !== undefined) validateApproval(config.approval);
   if (isRecord(config.policy) && config.policy.approve !== undefined && (config.policy.approve as unknown[]).length > 0 && config.approval === undefined) {

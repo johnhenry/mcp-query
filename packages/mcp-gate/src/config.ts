@@ -21,6 +21,7 @@ import type { GatewayInteractions, GatewayExtensions } from "@johnhenry/mcp-quer
 import type { UrlElicitationPolicy } from "./interaction.js";
 import type { GateFilesPolicy } from "./files.js";
 import type { GateCardConfig } from "./card.js";
+import type { CodeModeSetting } from "./code-mode/config.js";
 
 /**
  * Policy for the ANSWER hop of a forwarded round (`interactions: "forward"`): the consumer's
@@ -256,6 +257,18 @@ export interface GateConfig {
    * only (library mode never adds it). Needs SDK 2.4.0 or newer; on an older SDK the gate starts without them and logs one line.
    */
   builtinSkills?: boolean;
+  /**
+   * OPT-IN code mode, default off. The consumer gets two tools, `gate_search_api` (find upstream tools and read their
+   * TypeScript signatures, only the matching ones) and `gate_execute` (run a short JavaScript program in a sandbox that
+   * has no ambient authority and only a frozen `gate.<server>.<tool>(args)` API). Every call the program makes goes
+   * through this gate's interceptor chain exactly like a direct `tools/call` (policy, approval, circuit breaker, rate
+   * limit, redaction, audit with the run id); only the program's final result goes back to the model. The two tools
+   * themselves are NOT subject to `policy` or `rateLimit`: any caller of this gate can start a run or a search.
+   * `true` / `"both"`: the two tools are added and every upstream tool stays listed. `"only"`: the two tools are the
+   * whole tool surface. `{ mode, limits }` sets the mode and the per-run limits. Needs the optional peer
+   * `quickjs-emscripten` (the gate fails to start without it, with the install command). Node `createGate` only.
+   */
+  codeMode?: CodeModeSetting;
   /**
    * Audit sink for every op (read/call/query), including denials. Default: one line to
    * stderr. The only persistence hook gate has — everything else in gate is in-memory —

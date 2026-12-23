@@ -21,7 +21,9 @@ const needsSkillsSdk = describe.skipIf(!SUPPORTED);
 
 const SKILLS = "io.modelcontextprotocol/skills";
 const SKILLS_DIR = fileURLToPath(new URL("../skills/", import.meta.url));
+// Served always with `builtinSkills`; `gate-code-mode` is also in the directory but served only while `codeMode` is on (code-mode-skill.test.ts).
 const EXPECTED = ["configuring-mcp-gate", "using-mcp-gate"];
+const ALL_DIRS = [...EXPECTED, "gate-code-mode"].sort();
 const closers: Array<() => Promise<unknown>> = [];
 afterEach(async () => {
   while (closers.length) await closers.pop()!().catch(() => {});
@@ -52,7 +54,7 @@ async function rig(config: Partial<GateConfig> = {}, upstreams: GateConfig["upst
 describe("the shipped skills directory", () => {
   it("holds exactly the expected skills, each with a SKILL.md under 200 lines", () => {
     const dirs = readdirSync(SKILLS_DIR).filter((d) => statSync(join(SKILLS_DIR, d)).isDirectory()).sort();
-    expect(dirs).toEqual(EXPECTED);
+    expect(dirs).toEqual(ALL_DIRS);
     for (const d of dirs) {
       const md = readFileSync(join(SKILLS_DIR, d, "SKILL.md"), "utf8");
       expect(md.split("\n").length).toBeLessThan(200);

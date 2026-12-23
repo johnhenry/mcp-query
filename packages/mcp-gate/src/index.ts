@@ -10,6 +10,8 @@ import { buildGateClient } from "./client.js";
 import { resolveUpstream } from "./upstream.js";
 import { validateGateUpstream } from "./validate.js";
 import { BUILTIN_SKILLS_SERVER, builtinSkillsUpstream } from "./skills.js";
+import { resolveCodeMode } from "./code-mode/config.js";
+import { assertCodeModeAvailable, createCodeMode } from "./code-mode/index.js";
 import type { MCPClient } from "@johnhenry/mcp-query";
 
 export type { ApprovalConfig, ApprovalRequest, GateConfig, GatePolicy, GatePolicyRules, AnswerPolicy, AnswerPolicyRules, PolicyOptions, PolicyScope, PolicyRule, PolicyDecision, GateUpstream, StdioUpstreamSpec, HttpUpstreamSpec, SecretRef, UpstreamAuth, ClientCredentialsAuth, EnterpriseAuth } from "./config.js";
@@ -25,6 +27,8 @@ export { filesGuard, hostAllowed, type GateFilesPolicy } from "./files.js";
 export { gateServerCard, gateCardUrl, createGateCardHandler, GATE_CARD_META_KEY, type GateCardConfig, type GateServerCard } from "./card.js";
 export { urlElicitationPolicy, compileUrlPolicy, createAnswerGuard, createRequestGuard, compileAnswerPolicy, type UrlElicitationPolicy, type AnswerGuardOptions } from "./interaction.js";
 export { CircuitOpenError } from "@johnhenry/mcp-query/server";
+export type { CodeModeConfig, CodeModeLimits, CodeModeSetting } from "./code-mode/config.js";
+export { schemaToTs, toolDeclaration } from "./code-mode/dts.js";
 
 export interface Gate {
   /** The gateway re-server (a v2-SDK Server — mcp-query moved to @modelcontextprotocol/server). Connect it to a transport (stdio / Streamable HTTP) to serve it — optional, see "library mode" in the README. */
@@ -45,20 +49,27 @@ export interface Gate {
    * SDK's `requireBearerAuth` and pass the verified `AuthInfo` along (see the README, "Inbound
    * authentication"). Close it before the gate.
    */
-  handler(opts?: Omit<GatewayHandlerOptions, "namespace" | "interactions" | "inboundAuth" | "guardAnswers" | "guardInputRequests" | "filter" | "annotate">): ReturnType<typeof createGatewayHandler>;
+  handler(opts?: Omit<GatewayHandlerOptions, "namespace" | "interactions" | "inboundAuth" | "guardAnswers" | "guardInputRequests" | "filter" | "annotate" | "localTools">): ReturnType<typeof createGatewayHandler>;
   close(): Promise<void>;
 }
 
 /** Build (and connect) a gate from config. Connect `gate.server` to a transport to serve. */
 export async function createGate(config: GateConfig): Promise<Gate> {
+  // Opt-in code mode: fail at startup, with the fix, if the optional sandbox dependency is missing.
+  const codeModeSetting = resolveCodeMode(config.codeMode);
+  if (codeModeSetting) await assertCodeModeAvailable();
   // Opt-in: the gate's own skills ride along as one more upstream (see ./skills.ts), unless the name is taken.
   const builtin =
-    config.builtinSkills === true && !Object.hasOwn(config.upstreams ?? {}, BUILTIN_SKILLS_SERVER) ? await builtinSkillsUpstream() : undefined;
+    config.builtinSkills === true && !Object.hasOwn(config.upstreams ?? {}, BUILTIN_SKILLS_SERVER) ? await builtinSkillsUpstream({ codeMode: codeModeSetting !== undefined }) : undefined;
   const skillsOnly = builtin ? { peer: BUILTIN_SKILLS_SERVER, live: true } : undefined;
   const parts = await buildGateClient(builtin ? { ...config, upstreams: { ...config.upstreams, [BUILTIN_SKILLS_SERVER]: builtin } } : config, resolveUpstream, skillsOnly ? { skillsOnly } : {});
   const { client } = parts;
 
+  // Code mode's two tools ride on the gateway's own-tools hook; every call they make goes back through `client`'s chain.
+  const codeMode = codeModeSetting ? createCodeMode(codeModeSetting, { audit: parts.audit, redact: config.redact, approvals: parts.approvals }) : undefined;
+
   const gatewayOptions = {
+    localTools: codeMode?.localTools,
     namespace: config.namespace ?? true,
     interactions: config.interactions,
     inboundAuth: config.inboundAuth,

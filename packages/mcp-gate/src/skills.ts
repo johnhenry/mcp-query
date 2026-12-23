@@ -43,8 +43,11 @@ export async function builtinSkillsSupported(): Promise<boolean> {
   }
 }
 
-/** Build the built-in skills upstream, or `undefined` when the skills cannot be loaded (never throws). */
-export async function builtinSkillsUpstream(): Promise<ConnectionConfig | undefined> {
+/** The skill that is only served while code mode is on: a guide to a feature that is off would be noise. */
+export const CODE_MODE_SKILL = "gate-code-mode";
+
+/** Build the built-in skills upstream, or `undefined` when the skills cannot be loaded (never throws). `codeMode`: this gate has code mode on, so its skill is served too. */
+export async function builtinSkillsUpstream(opts: { codeMode?: boolean } = {}): Promise<ConnectionConfig | undefined> {
   try {
     if (!import.meta.url.startsWith("file:")) return undefined;
     const { fileURLToPath } = await import("node:url");
@@ -56,7 +59,9 @@ export async function builtinSkillsUpstream(): Promise<ConnectionConfig | undefi
     const [a, b] = await Promise.all([load(SERVER_SKILLS), load(SERVER_SKILLS_NODE)]);
     const { SkillsExtension } = a as unknown as Pick<SdkSkills, "SkillsExtension">;
     const { nodeSkillFiles } = b as unknown as Pick<SdkSkills, "nodeSkillFiles">;
-    const catalog = await SkillsExtension.load(nodeSkillFiles(dir), { strict: true });
+    const files = nodeSkillFiles(dir) as { list(dir: string): Promise<Array<{ name: string; kind: string }>>; read(path: string): Promise<Uint8Array> };
+    const served = opts.codeMode ? files : { ...files, list: async (d: string) => (await files.list(d)).filter((e) => d !== "" || e.name !== CODE_MODE_SKILL) };
+    const catalog = await SkillsExtension.load(served, { strict: true });
     return {
       // One catalog, one McpServer per (re)connect: the SDK allows a single skills extension per server.
       transport: () => {

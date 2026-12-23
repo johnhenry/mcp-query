@@ -13,6 +13,7 @@ import { forwardsAnything, urlElicitationPolicy } from "./interaction.js";
 import { filesGuard } from "./files.js";
 import { resolveHttpUpstream } from "./upstream-http.js";
 import { validateGateConfig, validateGateUpstream } from "./validate.js";
+import { resolveCodeMode } from "./code-mode/config.js";
 
 /**
  * Per-(server, tenant) keying for rateLimit()/circuitBreaker() — mcp-query's own defaults key
@@ -155,6 +156,8 @@ export interface GateClient {
  * throws. In Node, `createGate` from the main entry also gives you `gate.server`.
  */
 export async function createGateClient(config: GateConfig): Promise<GateClient> {
+  validateGateConfig(config); // first, so a config that is not an object (or has a bad codeMode) gets the validation error, not a TypeError
+  if (resolveCodeMode(config.codeMode)) throw new Error("invalid gate config: codeMode serves two gateway tools and needs createGate (Node); createGateClient has no gateway server");
   const parts = await buildGateClient(config, resolveHttpUpstream);
   const { client } = parts;
   const addUpstream = async (name: string, upstream: GateUpstream) => {
