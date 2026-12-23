@@ -10,7 +10,7 @@ mcp-query <verb> [args] [--json|--raw]
 | ------------ | ------------------------------------------------------------------- | ------------ |
 | **Tools**    | `codegen` `inspect` `contract` `lint` `docs` `bench` `record` `gate` | Umbrella over the per-tool CLIs (lazy-loaded). |
 | **Registry** | `add` `servers`/`ls` `remove`/`rm` `get` `import` `login` `logout`   | A named catalog of MCP servers. |
-| **Client**   | `tools` `call` `read` `prompt` `ping` `skills` `skill` `tasks`       | Drive a live server. |
+| **Client**   | `tools` `call` `read` `prompt` `ping` `skills` `skill` `tasks` `events` | Drive a live server. |
 
 `mcp-query help` (or `--help`) prints the grouped verb list.
 
@@ -96,6 +96,9 @@ mcp-query skills docs                                   # skills/list
 mcp-query skill  docs skill://pdf-tools/SKILL.md --file references/GUIDE.md   # verified against the manifest
 mcp-query tasks get    linear task-1                    # tasks/get
 mcp-query tasks cancel linear task-1
+mcp-query events ops                                    # events/list: a server's event types
+mcp-query events ops incident.created severity=P1       # one events/poll from now: prints a cursor
+mcp-query events ops incident.created severity=P1 --cursor c42   # the events since that cursor
 mcp-query call linear delete_repo --repo acme/x --answer confirm=true   # answer an input_required round
 
 # Inline (no registration needed)
@@ -112,7 +115,7 @@ roots requests need a JSON answer.
 
 ### `--era`: which handshake
 
-Every verb that connects (`tools` `call` `read` `prompt` `skills` `skill` `tasks` `ping` `session`, and
+Every verb that connects (`tools` `call` `read` `prompt` `skills` `skill` `tasks` `events` `ping` `session`, and
 `--daemon` calls) takes `--era auto|legacy`. The default is **`auto`**: probe `server/discover` first (a
 2026-07-28 server answers it, so there is no `initialize`), and fall back to the `initialize` handshake for
 anything else. `--era legacy` skips the probe and always uses `initialize`.
@@ -139,6 +142,8 @@ probe). Their contracts record the handshake in `protocol.era`, and a pin made w
 without a breaking change (see the [mcp-contract README](../mcp-contract#--era-which-handshake-captures-the-surface)).
 `skill` refuses a file that is not in the skill's manifest or whose size/digest differs.
 `tasks` on a 2026-07-28 connection needs an SDK that allows `tasks/*` there (>= 2.3.0).
+`events <server> <name>` sends one `events/poll` and exits: it does not keep polling, and push and webhook delivery are not
+used. Events need a 2026-07-28 connection (`--era auto`, the default).
 
 `--json` emits machine-readable output (and, on failure, a
 `{ server, tool, issue, message }` object where `issue` is one of

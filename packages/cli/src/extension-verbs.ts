@@ -3,6 +3,8 @@
 //   mcp-query skills <server>                         list a server's skills (skills/list)
 //   mcp-query skill  <server> <uri> [--file <ref>]    read one skill file, verified against the manifest
 //   mcp-query tasks get|cancel <server> <taskId>      inspect or cancel a task (SEP-2663)
+//   mcp-query events <server>                         list a server's event types (events/list, SEP-3415)
+//   mcp-query events <server> <name> [key=value …] [--cursor <c>]   one events/poll
 //   mcp-query call|prompt … --answer key=value        answer an `input_required` round non-interactively
 //
 // Everything here works on an ALREADY-connected SDK client (same split as invoke.ts), speaks the
@@ -12,13 +14,14 @@
 import { createHash } from "node:crypto";
 import type { Client } from "@modelcontextprotocol/client";
 import { formatResult, type OutputMode } from "./format.js";
-import type { InvokeFlags } from "./invoke.js";
+import { parseCallArgs, type InvokeFlags } from "./invoke.js";
 import { describeRequests, type PendingRequests } from "../../mcp-contract/src/index.js";
 
 const log = (s: string): void => console.log(s);
 const PASS = { "~standard": { version: 1, vendor: "mcp-query-cli", validate: (value: unknown) => ({ value }) } };
 const CLIENT_CAPABILITIES_META_KEY = "io.modelcontextprotocol/clientCapabilities";
 const TASKS_EXT = "io.modelcontextprotocol/tasks";
+const EVENTS_EXT = "io.modelcontextprotocol/events";
 
 function modeOf(f: InvokeFlags): OutputMode {
   if (f.raw) return "raw";
@@ -121,6 +124,57 @@ export async function opTasks(client: Client, sub: string | undefined, taskId: s
   if (inputRequests && typeof inputRequests === "object") log(`\npending input:\n${describeRequests(inputRequests as PendingRequests)}`);
   if (payload !== undefined) log(`\nresult:\n${JSON.stringify(payload, null, 2)}`);
   if (error !== undefined) log(`\nerror:\n${JSON.stringify(error, null, 2)}`);
+}
+
+// ── events (poll delivery) ──────────────────────────────────────────────────
+
+interface EventTypeEntry {
+  name: string;
+  description?: string;
+  delivery?: string[];
+}
+interface EventEntry {
+  eventId?: string;
+  timestamp?: string;
+  data?: unknown;
+}
+
+async function listAllEventTypes(client: Client): Promise<EventTypeEntry[]> {
+  const out: EventTypeEntry[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await rawRequest(client, "events/list", cursor ? { cursor } : {});
+    if (!Array.isArray(page.events)) throw new Error(`server returned no \`events\` array for events/list (does it advertise ${EVENTS_EXT}?)`);
+    out.push(...(page.events as EventTypeEntry[]));
+    cursor = typeof page.nextCursor === "string" ? page.nextCursor : undefined;
+  } while (cursor);
+  return out;
+}
+
+/**
+ * `events <server>` lists the event types. `events <server> <name> [key=value …] [--cursor <c>]` sends ONE
+ * `events/poll`: without `--cursor` the server starts from now (no events, a cursor to pass next time); with
+ * it, the events since. It does not keep polling, and it does not use push or webhook delivery.
+ */
+export async function opEvents(client: Client, name: string | undefined, argTokens: string[], f: InvokeFlags): Promise<void> {
+  const mode = modeOf(f);
+  const advertised = (client.getServerCapabilities() as { extensions?: Record<string, unknown> } | undefined)?.extensions?.[EVENTS_EXT];
+  if (advertised === undefined) throw new Error(`this server does not advertise ${EVENTS_EXT} (events need a 2026-07-28 connection: check --era)`);
+  if (!name) {
+    const types = await listAllEventTypes(client);
+    if (mode === "json" || mode === "raw") return log(JSON.stringify(types, null, 2));
+    if (!types.length) return log("no event types");
+    return log(formatResult(types.map((t) => ({ name: t.name, delivery: (t.delivery ?? []).join(", "), description: t.description ?? "" })), "human"));
+  }
+  const meta = { [CLIENT_CAPABILITIES_META_KEY]: { extensions: { [EVENTS_EXT]: {} } } };
+  const result = await rawRequest(client, "events/poll", { name, arguments: parseCallArgs(name, argTokens).args, cursor: f.cursor ?? null, _meta: meta });
+  if (mode === "json" || mode === "raw") return log(JSON.stringify(result, null, 2));
+  const events = Array.isArray(result.events) ? (result.events as EventEntry[]) : [];
+  if (result.truncated === true) log("truncated: the server no longer holds every event after that cursor, so some were missed");
+  for (const ev of events) log(`${ev.timestamp ?? ""}  ${ev.eventId ?? ""}  ${JSON.stringify(ev.data ?? null)}`);
+  if (!events.length) log(f.cursor ? "no new events" : "no events yet (a first poll starts from now)");
+  log(typeof result.cursor === "string" ? `cursor: ${result.cursor}` : "cursor: none (this event type cannot resume)");
+  if (result.hasMore === true) log("more events are ready: poll again with that cursor");
 }
 
 // ── multi round-trip requests (--answer) ────────────────────────────────────
