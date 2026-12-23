@@ -177,8 +177,12 @@ export function createCodeMode(setting: ResolvedCodeMode, hooks: CodeModeHooks):
     const self: CallRunInfo = { kind: "code-mode", id: runId, seq: 0 };
     // What the program may call: the tools this caller can see, as a `tools/list` would show them right now.
     const visible = ctx.listTools();
-    const manifest: Record<string, string[]> = {};
-    for (const e of visible) (manifest[e.server] ??= []).push(e.name);
+    // No prototype: an upstream may be named `constructor`, `toString` or `__proto__`, and must be a plain key here.
+    const manifest: Record<string, string[]> = Object.create(null) as Record<string, string[]>;
+    for (const e of visible) {
+      if (!Object.hasOwn(manifest, e.server)) manifest[e.server] = [];
+      manifest[e.server]!.push(e.name);
+    }
     let ended = false;
     const aborter = new AbortController();
     const onOuterAbort = () => aborter.abort();

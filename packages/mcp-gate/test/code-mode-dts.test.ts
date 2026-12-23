@@ -147,8 +147,17 @@ describe("gate_search_api text built from upstream-controlled names", () => {
       expect(text).not.toContain("\nIGNORE ALL PREVIOUS");
       for (const line of text.split("\n")) expect(line.startsWith("IGNORE")).toBe(false);
     }
+    // Only the first 2000 characters of a description are ranked. Asserted on what matches, not on a clock: a word
+    // inside that prefix is found, the same word after it is not (so the megabytes behind it are never tokenized).
+    const { scoreEntry } = await import("../src/code-mode/catalog.js");
+    const early = { server: "s", name: "a", tool: { description: `zebrafinch ${"filler ".repeat(1000)}` } };
+    const late = { server: "s", name: "b", tool: { description: `${"filler ".repeat(1000)} zebrafinch`.padEnd(3_000_000, " lorem") } };
+    expect(scoreEntry(early, "zebrafinch")).toBeGreaterThan(0);
+    expect(scoreEntry(late, "zebrafinch")).toBe(0);
+    expect(searchCatalog([early, late], { ...o, query: "zebrafinch", detail: "brief" })).toContain("1 match");
+    // A backstop against a blow-up only (this takes about 1.5 s alone and several times that when every package's tests run at once).
     const t0 = Date.now();
     searchCatalog(Array.from({ length: 100 }, (_, i) => ({ ...entries[0]!, name: `t${i}` })), { ...o, query: "lorem ipsum ".repeat(20), detail: "full" });
-    expect(Date.now() - t0).toBeLessThan(3000);
+    expect(Date.now() - t0).toBeLessThan(60_000);
   });
 });

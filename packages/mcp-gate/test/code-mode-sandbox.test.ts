@@ -1,7 +1,7 @@
 // The code-mode sandbox on its own: a locked-down child process running QuickJS. These tests start real children.
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { fork } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -232,7 +232,8 @@ describe("no ambient authority", () => {
 });
 
 describe("the child process's own permissions (what a breakout of the engine would still face)", () => {
-  const dir = mkdtempSync(join(tmpdir(), "gate-sandbox-probe-"));
+  // The real path: on macOS the temp directory is a link (/var -> /private/var), and `--allow-fs-read` is checked against the path as resolved.
+  const dir = mkdtempSync(join(realpathSync(tmpdir()), "gate-sandbox-probe-"));
   afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
   async function probeChild(body: string): Promise<Record<string, unknown>> {

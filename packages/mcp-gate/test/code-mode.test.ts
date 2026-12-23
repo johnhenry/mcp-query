@@ -125,6 +125,10 @@ describe("the surface", () => {
 
   it("library mode has no gateway server, so it refuses codeMode instead of ignoring it", async () => {
     await expect(createGateClient({ upstreams: {}, codeMode: true })).rejects.toThrow(/codeMode .* needs createGate/);
+    // A config that is not an object, or whose codeMode is malformed, still gets the validation error (not a TypeError from reading `codeMode`).
+    await expect(createGateClient(null as never)).rejects.toThrow("invalid gate config: expected a GateConfig object (got null)");
+    await expect(createGateClient(undefined as never)).rejects.toThrow(/^invalid gate config: expected a GateConfig object/);
+    await expect(createGateClient({ upstreams: {}, codeMode: "bogus" } as never)).rejects.toThrow(/^invalid gate config: "codeMode" must be a boolean/);
   });
 });
 
@@ -488,6 +492,37 @@ describe("code mode is not a bypass: every call goes through the chain", () => {
     expect((await r.run('return await gate["my-server"]["list-items"]({})')).result).toEqual([1, 2]);
     expect(await r.search({ query: "items" })).toContain('"my-server": {');
     expect(await r.search({ server: "my-server" })).toContain('gate["my-server"]["list-items"] - List items.');
+  });
+  it("an upstream named like a member of Object.prototype (constructor, toString, __proto__) is a server like any other", async () => {
+    for (const name of ["constructor", "toString", "__proto__"]) {
+      const named = rawUpstream([T("t", () => text(`hi ${name}`), { description: "A tool." })], name);
+      const plain = rawUpstream([T("ok", () => text("fine"))], "up");
+      // Own keys, the way a parsed JSON config has them (`upstreams.__proto__ = ...` on a literal would set the prototype instead).
+      const upstreams = JSON.parse(`{${JSON.stringify(name)}:null,"up":null}`) as GateConfig["upstreams"];
+      upstreams[name] = { transport: named.transport };
+      upstreams.up = { transport: plain.transport };
+      expect(Object.keys(upstreams)).toEqual([name, "up"]);
+      const gate = await createGate({ audit: () => {}, codeMode: true, upstreams });
+      const [ct, st] = InMemoryTransport.createLinkedPair();
+      await gate.server.connect(st);
+      const consumer = new Client({ name: "c", version: "1" }, { capabilities: {} });
+      await consumer.connect(ct);
+      closers.push(async () => {
+        await consumer.close();
+        await gate.close();
+        await Promise.all([named.close(), plain.close()]);
+      });
+      const call = async (tool: string, args: Record<string, unknown>) => ((await consumer.callTool({ name: tool, arguments: args })) as { content: Array<{ text: string }> }).content[0]!.text;
+      const p = JSON.parse(await call("gate_execute", { code: `return [Object.keys(gate), await gate[${JSON.stringify(name)}].t({}), await gate.up.ok({})]` })) as Payload;
+      expect(p.error).toBeUndefined();
+      expect(p.result).toEqual([[name, "up"], `hi ${name}`, "fine"]);
+      expect(named.calls).toHaveLength(1);
+      expect(await call("gate_search_api", { server: name })).toContain(`gate.${name}.t - A tool.`);
+      // The names the program does NOT have are still refused, whatever Object.prototype holds.
+      const q = JSON.parse(await call("gate_execute", { code: "try { return await gate.up.constructor({}) } catch (e) { return e.message }" })) as Payload;
+      expect(String(q.result)).not.toBe("fine");
+      expect(plain.calls).toHaveLength(1);
+    }
   });
 });
 
