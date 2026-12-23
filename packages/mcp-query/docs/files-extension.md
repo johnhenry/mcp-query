@@ -15,6 +15,14 @@ Tracked in [#84](https://github.com/johnhenry/mcp-query/issues/84).
   Where the post and the draft differ (the post shows `digest` as a bare hash, the draft makes it
   `{ algorithm: "sha-256", value }`), the draft wins.
 
+## The draft has moved since (2026-12-14)
+
+The prototype below follows the 2026-11-09 draft. On 2026-12-14 the draft (commit `0608027`) dropped the
+`upload_required` result type: an upload request is now a core `input_required` result with the targets under
+`_meta["io.modelcontextprotocol/files"].uploads`, and `SEP-3635` proposes the extension (open, draft). The client
+and the mock here still speak the 2026-11-09 shape. The gate's upload rule recognises both shapes. The rest is
+tracked in [#84](https://github.com/johnhenry/mcp-query/issues/84).
+
 ## Turning it on
 
 ```ts
@@ -92,7 +100,8 @@ Without `experimental.files` nothing changes: no capability is declared, argumen
 Uploads bypass the gate by design: the client sends bytes straight to a URL the server names. The owner's decision is that the gate
 **denies by default**.
 
-- An `upload_required` round that reaches a gate is refused (`-32003`, audited `denied`, the error names the hosts, never the URL)
+- An upload round that reaches a gate, in the `upload_required` shape or as an `input_required` result with
+  `_meta["io.modelcontextprotocol/files"].uploads`, is refused (`-32003`, audited `denied`, the error names the hosts, never the URL)
   unless every upload URL's host matches `experimental.files.allowUploadHosts` (host globs). With the gate's own client performing the
   upload (library mode, `experimental.files.upload: true`, which requires a non-empty `allowUploadHosts`), the host is judged on the
   separate `files/upload` operation before any bytes move, and an allowed upload is audited with file name, size, digest and host.

@@ -64,6 +64,22 @@ const hostOf = (target: unknown): string => {
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
+/**
+ * An upload round in either shape the draft has had. Until 2026-12-14 it was its own result type
+ * (`resultType: "upload_required"`, `uploads` at the top level). Since then it is a core `input_required`
+ * result with the targets under `_meta["io.modelcontextprotocol/files"].uploads`. A present `uploads` member
+ * that is not a list counts as an upload round with nothing to check, which is refused.
+ */
+function uploadRound(result: Record<string, unknown>): { uploads: unknown[]; label: string; legacy: boolean } | undefined {
+  if (result.resultType === "upload_required") {
+    return { uploads: Array.isArray(result.uploads) ? result.uploads : [], label: "upload_required", legacy: true };
+  }
+  if (result.resultType !== "input_required" || !isRecord(result._meta)) return undefined;
+  const ext = result._meta[FILES_EXT];
+  if (!isRecord(ext) || ext.uploads === undefined || ext.uploads === null) return undefined;
+  return { uploads: Array.isArray(ext.uploads) ? ext.uploads : [], label: "upload request", legacy: false };
+}
+
 /** Names of the top-level params of a tool's input schema that carry `x-mcp-file`. */
 function fileParams(def: Operation["def"]): string[] {
   const props = (def?.inputSchema as { properties?: Record<string, unknown> } | undefined)?.properties;
@@ -71,7 +87,8 @@ function fileParams(def: Operation["def"]): string[] {
 }
 
 /**
- * The interceptor. Always installed by the gate (so an upstream `upload_required` is refused by default); the
+ * The interceptor. Always installed by the gate (so an upstream upload round, in the old `upload_required`
+ * shape or the current `input_required` + `_meta` one, is refused by default); the
  * download and argument limits apply only when `experimental.files` is configured, so a gate without it
  * behaves exactly as before.
  */
@@ -106,17 +123,20 @@ export function filesGuard(policy: GateFilesPolicy | undefined): RequestIntercep
     if (!isRecord(result)) return result;
 
     // An upload round that reached the gate unhandled: deny by default, name the hosts, never the URLs.
-    if (result.resultType === "upload_required") {
-      const uploads = Array.isArray(result.uploads) ? result.uploads : [];
-      const hosts = [...new Set(uploads.map(hostOf))];
+    const round = uploadRound(result);
+    if (round) {
+      const hosts = [...new Set(round.uploads.map(hostOf))];
       const blocked = hosts.filter((h) => !hostAllowed(h, policy?.allowUploadHosts));
       op.state.files = { phase: "upload", hosts, action: "refused" };
       if (blocked.length > 0 || hosts.length === 0) {
         throw new AuthorizationError(
-          `upload_required refused: ${blocked.length ? `upload host(s) ${blocked.join(", ")} not on the gate's allowUploadHosts` : "no upload hosts to check"}. Uploads bypass the gate, so it denies them unless every target host is allowlisted.`,
+          `${round.label} refused: ${blocked.length ? `upload host(s) ${blocked.join(", ")} not on the gate's allowUploadHosts` : "no upload hosts to check"}. Uploads bypass the gate, so it denies them unless every target host is allowlisted.`,
         );
       }
-      throw new Error(`upload_required refused: its hosts (${hosts.join(", ")}) are allowlisted, but the gate does not relay upload rounds to consumers; set experimental.files.upload to let the gate's own client perform them`);
+      throw new Error(
+        `${round.label} refused: its hosts (${hosts.join(", ")}) are allowlisted, but the gate does not relay upload rounds to consumers` +
+          (round.legacy ? "; set experimental.files.upload to let the gate's own client perform them" : ""),
+      );
     }
 
     // Download targets in the result (policy-configured gates only).
