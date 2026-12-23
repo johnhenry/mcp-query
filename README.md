@@ -250,6 +250,12 @@ In this monorepo the satellite packages consume `mcp-query` directly from its Ty
 **source** (`packages/mcp-query/src`) for a zero-build dev loop; only `mcp-query` itself
 emits a `dist/` for publishing.
 
+**Requirements.** Node.js 26 or later and npm (`engines.node`; CI runs Node 26 on
+`ubuntu-latest`). One test calls a system tool: the child-process reaping test in
+`packages/mcp-gate/test/reap.test.ts` lists processes with `pgrep`, and fails with a
+`TypeError` on a machine without it. No other test calls a system tool, and none needs a
+browser: the UI tests run in happy-dom. On NixOS the nixpkgs attribute is `procps`.
+
 ## Status
 
 `mcp-query` on `main` is what `latest` on npm is released from (MCP 2025-11-25 by default,
