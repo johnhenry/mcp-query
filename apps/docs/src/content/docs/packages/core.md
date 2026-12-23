@@ -121,7 +121,7 @@ The MCP bonus: a chunk of the invalidation you'd hand-declare in RTK Query is
   Layer 2: CONNECTIONS ─────────────────┴─────────────────────────┴──────────────────────────────
   MCPClient            multiplexer + router + host handlers (sampling/elicitation/roots)
    └─ ServerConnection (×N)  LSP-style state machine · dynamic registration · reconnect+reconcile
-        └─ @modelcontextprotocol/sdk Client  ── stdio / Streamable HTTP / SSE
+        └─ @modelcontextprotocol/client Client  ── stdio / Streamable HTTP / SSE
 ```
 
 **The seam that matters:** the connection layer *drives* the cache layer.
@@ -136,8 +136,7 @@ The MCP bonus: a chunk of the invalidation you'd hand-declare in RTK Query is
 import { MCPClient } from "@johnhenry/mcp-query";
 import { MCPProvider, useResource, useTool, useTools } from "@johnhenry/mcp-query/react";
 import { DevtoolsHub, MCPDevtools } from "@johnhenry/mcp-query/devtools";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { StdioClientTransport, StreamableHTTPClientTransport } from "@johnhenry/mcp-query/transports";
 
 const hub = new DevtoolsHub();
 
@@ -149,7 +148,7 @@ const client = new MCPClient({
   schemeMap: { file: "fs", github: "github" },
   handlers: {
     // Registering a handler is what advertises the capability to the server.
-    elicitation: async (req) => showModal(req.message, req.requestedSchema), // → UI dialog
+    elicitation: async (req) => showModal(req.message, "requestedSchema" in req ? req.requestedSchema : undefined), // → UI dialog
     roots:       () => [{ uri: "file:///work" }],
     // no `sampling` → not advertised → server never asks for an LLM. (non-agentic)
   },
@@ -185,6 +184,7 @@ function Issues() {
 
   const { tools } = useTools({ server: "github" }); // re-renders on tools/list_changed
   // ...render `inputSchema` as a form; gate a confirm dialog on `isDestructive`...
+  return null;
 }
 ```
 
