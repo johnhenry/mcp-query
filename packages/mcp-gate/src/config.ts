@@ -262,7 +262,8 @@ export interface GateConfig {
    * TypeScript signatures, only the matching ones) and `gate_execute` (run a short JavaScript program in a sandbox that
    * has no ambient authority and only a frozen `gate.<server>.<tool>(args)` API). Every call the program makes goes
    * through this gate's interceptor chain exactly like a direct `tools/call` (policy, approval, circuit breaker, rate
-   * limit, redaction, audit with the run id); only the program's final result goes back to the model.
+   * limit, redaction, audit with the run id); only the program's final result goes back to the model. The two tools
+   * themselves are NOT subject to `policy` or `rateLimit`: any caller of this gate can start a run or a search.
    * `true` / `"both"`: the two tools are added and every upstream tool stays listed. `"only"`: the two tools are the
    * whole tool surface. `{ mode, limits }` sets the mode and the per-run limits. Needs the optional peer
    * `quickjs-emscripten` (the gate fails to start without it, with the install command). Node `createGate` only.

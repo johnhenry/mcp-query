@@ -95,7 +95,9 @@ export interface GatewayLocalToolContext {
 /**
  * Tools the gateway serves itself, next to (or instead of) the upstreams' (mcp-gate's code mode uses this).
  * They are listed first, under the names given (never namespaced), and `call` runs them. They are not
- * subject to `filter`/`annotate`; whatever they do to upstreams goes through {@link GatewayLocalToolContext.callTool}.
+ * subject to `filter`/`annotate`, and a call of one does not pass the client's interceptor chain (no policy, rate limit
+ * or circuit breaker judges it; it is not audited unless it audits itself). Whatever they do to upstreams goes through
+ * {@link GatewayLocalToolContext.callTool}, which does.
  */
 export interface GatewayLocalTools {
   /** The tools to list. Read on every `tools/list`. An upstream tool whose listed name equals one of these is left out of the list. */

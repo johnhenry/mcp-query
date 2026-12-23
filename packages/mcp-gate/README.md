@@ -551,15 +551,17 @@ mode names follow `containerization-platform-web`'s (`tools` = `codeMode: false`
 
 **Nothing is bypassed.** Every call a program makes goes through the gate's own interceptor chain exactly like a direct `tools/call`:
 `policy` (a denied tool is not in the program's API; a call-time denial throws `denied`, with the same text), `approval` (the program waits for a person
-or handler, and cannot answer; when the run ends its pending approvals are withdrawn), `redact` (values going in, and the result, logs and errors going out),
+or handler, and cannot answer; when the run ends its pending approvals are withdrawn), `redact` (tool results going in, and the result, logs and errors going out),
 `rateLimit`, `circuitBreaker`, hidden discovery (hidden tools are in neither search nor the API) and `audit` (each inner call has its own entry with
 `run: { kind: "code-mode", id, seq }`, plus one for the run). A function policy sees `req.context.run`, so it can treat programs differently.
+The chain judges the calls a program makes, not the two tools: `gate_execute` and `gate_search_api` themselves are not subject to `policy` or `rateLimit`.
 
 **Sandbox.** The program runs in QuickJS compiled to WebAssembly (no host bindings: no `process`, `require`, `import`, `fetch`, timers, files), inside a
 child process started with `node --permission` (no network, files, child processes or workers; an empty environment), which the gate kills at the wall-clock
 limit. Limits (all under `codeMode.limits`): 30 s wall clock, 5 s of the program's own compute, 64 MiB memory, 200 tool calls, 16,000 bytes of result,
-20,000 bytes of source, 4 concurrent runs; a run that exceeds one is stopped and reported with a code (`timeout`, `limit_cpu`, `limit_memory`, `limit_calls`,
-...) and the gate keeps serving.
+20,000 bytes of source, 4 concurrent runs (one count for the whole gate, not per caller); a run that exceeds one is stopped and reported with a code
+(`timeout`, `limit_cpu`, `limit_memory`, `limit_calls`, ...) and the gate keeps serving. The compute limit stops tight loops only: the wall clock is the
+real bound on CPU, so the worst case is one core per run for the whole wall clock, `timeoutMs` x `maxConcurrentRuns` at a time.
 
 **Install.** `quickjs-emscripten` is an optional peer: `npm install quickjs-emscripten`. The base gate never loads it; with `codeMode` on and the
 package missing, `createGate` fails at startup saying so. It also needs Node 26: the permission model only denies the network and DNS from Node 25, so
@@ -568,8 +570,10 @@ not bundle the gate, since the sandbox's child script must be a file on disk.
 
 **What it does not protect against.** A model can still misuse the tools policy allows (code mode makes a misuse faster, not newly possible: use `approve`,
 `denyDestructive`, `rateLimit`, a low `maxCalls`). An approval your MCP client asks for `gate_execute` covers a whole program, unlike `policy.approve`, which is per
-inner call. Sandbox escapes are bugs: please report them. The limits are best-effort (a long native operation can overshoot the compute budget before the wall
-clock kills it). Redaction patterns do not see through encodings a program applies itself. Tool results are data and are returned flagged `untrusted`; they can
+inner call. Sandbox escapes are bugs: please report them. `cpuMs` is not enforced during long native operations (a program made of them runs until the
+wall clock kills it). `policy` and `rateLimit` do not apply to `gate_execute` and `gate_search_api` themselves, and `maxConcurrentRuns` is global, so one
+caller can occupy every slot while the others get `busy`. Very large call arguments are parsed by the gateway before they are refused. Redaction patterns
+do not see through encodings a program applies itself, and the message of an upstream's protocol error reaches the program unredacted (as it does a direct caller). Tool results are data and are returned flagged `untrusted`; they can
 still try to steer the model. Details, the sandbox comparison (QuickJS vs `node:vm` vs a permission-restricted process), the measurements (156 tools: 78,663 bytes of
 tool list against 1,865 bytes for the two tools, and 41,320 bytes through the model for six chained calls against 971 for one program) and the test map:
 [docs/code-mode.md](docs/code-mode.md).

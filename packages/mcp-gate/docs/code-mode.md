@@ -101,9 +101,13 @@ We run QuickJS **inside** a locked-down child process, so the three layers are i
 1. A child started with `node --permission`, allowed to read only its own script and the QuickJS packages (`quickjs-emscripten`,
    `quickjs-emscripten-core`, `@jitl/quickjs-*`; not the rest of `node_modules`), with no network, no child process,
    no worker, no addon, an empty environment, a V8 heap cap, and `--disallow-code-generation-from-strings`. It is SIGKILLed at the wall-clock
-   limit, on cancellation, and on any protocol violation. The gateway process never runs the program, so a loop or a memory bomb cannot stall or crash it.
+   limit, on cancellation, and on any protocol violation. The gateway process never runs the program, so a loop or a memory bomb runs in the child,
+   not in the gateway. The gateway does read every message the child sends: the arguments of a call are size-checked (1 MB) only after the gateway has
+   received and parsed them, so a program that sends very large arguments costs the gateway memory and time until the run ends. Measured: 4 concurrent
+   runs each sending 30 MB arguments in a loop took the gateway from 72 MB to 669 MB of RSS, with event-loop pauses of up to 167 ms, for the 30 s
+   the wall clock allowed; it kept serving.
 2. QuickJS inside it with a memory limit, a stack limit, and a compute budget that counts only time spent running the program (a program
-   waiting on a tool call or an approval is not computing).
+   waiting on a tool call or an approval is not computing). The compute budget stops tight loops only; see "Limits are best-effort" below.
 3. The parent treats the child as hostile: it validates every message, enforces the call count and size limits again, only lets through
    calls to tools in the program's manifest, and only ever `JSON.parse`s what comes back. Nothing from the sandbox is evaluated.
 
@@ -135,8 +139,8 @@ A program's call is `ctx.callTool(server, tool, args, { run })` in the gateway: 
 | Approval | The program waits at that call for the person (broker or handler). The request says it comes from a run. A refusal throws `denied: call up.write not approved (reason)`, the text a direct call gets. The sandbox has no way to answer; nothing auto-approves | the "approval: held for a person, never granted by code" block (7 tests) |
 | Approval when the run ends | Wall-clock timeout or cancellation withdraws the run's pending approvals; a late "approve" runs nothing | "when the run ends, its pending approval is withdrawn" |
 | Hidden discovery | `gate_search_api` and the program's API are built from the list `tools/list` would show: name-denied and `approval.discovery: "hidden"` tools are in neither | "a tool the gateway hides from discovery is not searchable", "approval.discovery: hidden keeps the tool out of the program's API" |
-| Redaction | Values returned into the program are already redacted by the chain; the final result, the logs and error messages are redacted again with the gate's own rules | "redaction" (3 tests) |
-| Rate limit | Parallel calls queue behind `rateLimit.concurrency` | "the rate limiter bounds a program's parallel calls" |
+| Redaction | Tool results (content, structured content, the text of an `isError` result) are redacted by the chain before the program sees them; the final result, the logs and error messages are redacted again with the gate's own rules. The message of an error an upstream raises as a protocol error is not redacted on the way in (see the security model) | "redaction" (3 tests) |
+| Rate limit | A program's parallel calls queue behind `rateLimit.concurrency`. `gate_execute` and `gate_search_api` themselves are not rate limited | "the rate limiter bounds a program's parallel calls" |
 | Circuit breaker | After the threshold, calls throw `circuit_open` without touching the upstream | "the circuit breaker opens..." |
 | Parallel calls | At most 8 of a run's calls are in the gate at once (the rest wait), so a parallel flood on an approval-gated tool asks a person 8 questions at a time, not 200 | "at most 8 of one run's calls..." |
 | Audit | Every inner call has its own entry (`run: { kind, id, seq }`, principal), plus one entry for the run (`server: "gate"`, `target: "gate_execute"`, `seq: 0`) and one per search. A program's attempt to call something it was never offered (a typo, a name-denied or hidden tool) is audited too, as `denied` with the run id (it counts toward `maxCalls`) | "audit" (3 tests) |
@@ -151,14 +155,14 @@ call throws `error`; `interactions: "forward"` is a consumer round-trip and has 
 | Key | Default | Ceiling | |
 | --- | ---: | ---: | --- |
 | `timeoutMs` | 30000 | 600000 | wall clock per run, waits on tools and approvals included; `gate_execute`'s `timeoutMs` can only lower it |
-| `cpuMs` | 5000 | 60000 | time the program itself computes |
+| `cpuMs` | 5000 | 60000 | time the program itself computes; best-effort, it stops tight loops but not long native calls (`timeoutMs` is the real bound on CPU) |
 | `memoryBytes` | 64 MiB | 512 MiB | sandbox heap |
 | `maxCalls` | 200 | 5000 | tool calls per run (enforced in the child and again in the parent) |
 | `maxSourceBytes` | 20000 | 200000 | program length |
 | `maxResultBytes` | 16000 | 1000000 | returned result; longer is cut and flagged `truncated` |
 | `maxLogBytes` | 8000 | 200000 | `console.log` capture |
 | `maxCallResultBytes` | 1000000 | 10000000 | one tool result handed to the program; bigger throws `too_large` |
-| `maxConcurrentRuns` | 4 | 64 | beyond it a run is refused with `busy`, not queued |
+| `maxConcurrentRuns` | 4 | 64 | beyond it a run is refused with `busy`, not queued; one count for the whole gate, not per caller |
 | `maxSearchChars` | 8000 | 100000 | one `gate_search_api` answer |
 | `maxSearchResults` | 8 | 25 | declarations per search (the caller may ask for fewer or more, up to 25) |
 
@@ -176,10 +180,26 @@ What it does **not** protect against:
   that answer covers a program you may not have read. The gate's own approvals (`policy.approve`) are per inner call and are the control to rely on.
 - **Sandbox escapes are bugs.** The design makes them hard (WebAssembly, no host bindings, a permission-restricted process), not impossible. Report them
   as security issues. The outer layer, Node's permission model, is Node's: its documentation cautions that it is no guarantee against malicious code that has already escaped the engine, which is why it sits behind the WebAssembly engine instead of being the only wall.
-- **Limits are best-effort.** The compute budget is checked as the engine runs, so a long native operation can overshoot it by a second or two (the
-  wall clock still kills it); the memory limit counts the engine's own heap, not the child process's baseline.
-- **Redaction patterns do not see through transformations.** A program can only see redacted values, but one that rebuilds a secret from its own literals or
-  encodes a value it was shown is outside what a pattern can catch. Redaction is applied again to what leaves, not made stronger.
+- **`cpuMs` is best-effort; the wall clock is the real bound on CPU.** The engine checks the budget only periodically as the program's own code runs (at loop
+  iterations and function calls), never inside a native operation. A tight loop (`while (true) {}`, a catastrophic regular expression, a large sort)
+  is stopped within about a second of the budget. A program whose time goes into a few long native calls is not stopped by it at all: with
+  `cpuMs: 500`, `for (;;) JSON.parse(JSON.stringify(aBigArray))` and `for (;;) new Array(5e6).fill(0).indexOf(1)` ran at full CPU until the wall
+  clock killed them, and a 64 MiB memory bomb took 9 to 17 s to reach the memory limit. So size the gate for the worst case, which is one CPU core
+  per run for the whole wall clock: `timeoutMs` x `maxConcurrentRuns` core-seconds at a time (30 s x 4 by default, and up to 600 s x 64 if you
+  raise both to their ceilings). The memory limit counts the engine's own heap, not the child process's baseline (the child is 125 to 185 MB of RSS).
+- **`gate_execute` and `gate_search_api` themselves are not judged by `policy` or `rateLimit`.** Each tool call made from inside a program is; the
+  two tools are served by the gateway and do not pass the interceptor chain. A caller whose policy denies every upstream tool can still start a
+  program (it can call nothing, but it runs and uses CPU until a limit stops it) and can still search (it is shown only what `tools/list` shows it).
+  The runs and searches are audited with the principal. If only some callers should have code mode, do not expose a code-mode gate to the others.
+- **`maxConcurrentRuns` is one count for the whole gate.** There is no per-caller share: one caller can occupy every slot, and until its runs end
+  (at most the wall clock) every other caller's `gate_execute` is refused with `busy`.
+- **Redaction patterns do not see through transformations.** Tool results are redacted before the program sees them, but a program that rebuilds a
+  secret from its own literals or encodes a value it was shown is outside what a pattern can catch. Redaction is applied again to what leaves, not
+  made stronger.
+- **An upstream's protocol-error message is not redacted on the way in.** `redact` rewrites results. When an upstream fails a call with a protocol
+  error (a thrown error, not an `isError` result), the program catches the message as the upstream sent it, the same text a direct `tools/call`
+  returns and the audit entry records. It is redacted where it leaves a run unchanged (the result, the logs, the run's error message); a program
+  that re-encodes it gets it out. Keep secrets out of upstream error messages, as for direct calls.
 - **Tool results are untrusted.** Text in a result can try to steer the model; the sandbox only keeps it from being executed. It is returned as data,
   flagged `untrusted: true`.
 - **Do not bundle the gate** if you use code mode: the sandbox child is a file next to the module and must be readable on disk.

@@ -5,7 +5,11 @@
 export interface CodeModeLimits {
   /** Wall-clock limit for one `gate_execute` run, in ms, waits on tool calls (and on a person's approval) included. Default 30000, ceiling 600000. */
   timeoutMs?: number;
-  /** Limit on the time the program itself spends computing (not waiting on a tool), in ms. Default 5000, ceiling 60000. */
+  /**
+   * Limit on the time the program itself spends computing (not waiting on a tool), in ms. Default 5000, ceiling 60000.
+   * Best-effort: it stops tight loops, but it is not checked during a native operation, so a program made of long native
+   * calls runs until `timeoutMs`. `timeoutMs` is the real bound on CPU.
+   */
   cpuMs?: number;
   /** Memory limit of the sandbox's JavaScript heap, in bytes. Default 67108864 (64 MiB), floor 1 MiB, ceiling 512 MiB. */
   memoryBytes?: number;
@@ -19,7 +23,10 @@ export interface CodeModeLimits {
   maxLogBytes?: number;
   /** Largest single tool result handed INTO the sandbox, in bytes of JSON; a bigger one makes that call throw. Default 1000000, ceiling 10000000. */
   maxCallResultBytes?: number;
-  /** Most runs executing at once on this gate; more are refused (code `busy`), not queued. Default 4, ceiling 64. */
+  /**
+   * Most runs executing at once on this gate; more are refused (code `busy`), not queued. Default 4, ceiling 64.
+   * One count for all callers: a single caller can occupy every slot. Worst-case CPU is about `timeoutMs` x this.
+   */
   maxConcurrentRuns?: number;
   /** Largest `gate_search_api` answer, in characters. Default 8000, ceiling 100000. */
   maxSearchChars?: number;
