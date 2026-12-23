@@ -1,5 +1,5 @@
 // The parent side of the code-mode sandbox: starts one locked-down child process per run, hands it the program, answers
-// its tool calls through `onCall`, and enforces the limits that need a clock (wall time) or a body count (calls) from
+// its tool calls through `onCall`, and enforces the limits that need a clock (wall time, compute time) or a body count (calls) from
 // OUTSIDE the child, so a program that defeats an in-engine limit still gets killed.
 //
 // Layers, outermost first:
@@ -49,6 +49,8 @@ const HERE = import.meta.url;
 const CHILD_EXT = HERE.endsWith(".ts") ? "ts" : "js";
 const READY_TIMEOUT_MS = 15_000;
 const MAX_ARGS_BYTES = 1_000_000;
+/** How far past `cpuMs` (in total, over a run) the parent lets the child compute before it kills it: room for the child's own (exact) check to report first. */
+export const CPU_GRACE_MS = 500;
 
 /** Is the optional dependency installed? Returns the entry file it resolves to, or why not. */
 export async function locateQuickJs(): Promise<{ ok: true; entry: string; linked: string } | { ok: false; reason: string }> {
@@ -229,6 +231,11 @@ export async function runInSandbox(run: SandboxRun): Promise<SandboxOutcome> {
     let settled = false;
     let started = false;
     let timer: NodeJS.Timeout | undefined;
+    // The compute budget, kept here as well as in the child: the engine cannot interrupt a long native operation, and a
+    // child stuck in one cannot report anything, so the parent times each stretch of computing and kills it (#137).
+    let cpuUsedMs = 0;
+    let busySince: number | undefined;
+    let cpuTimer: NodeJS.Timeout | undefined;
     const ready = setTimeout(() => end({ code: "sandbox_unavailable", message: "the sandbox process did not start in time" }), READY_TIMEOUT_MS);
 
     const finish = (o: Omit<SandboxOutcome, "calls" | "ms" | "logs" | "logsTruncated" | "truncated"> & Partial<SandboxOutcome>): void => {
@@ -236,6 +243,7 @@ export async function runInSandbox(run: SandboxRun): Promise<SandboxOutcome> {
       settled = true;
       clearTimeout(ready);
       if (timer) clearTimeout(timer);
+      if (cpuTimer) clearTimeout(cpuTimer);
       run.signal?.removeEventListener("abort", onAbort);
       child.removeAllListeners();
       child.on("error", () => {}); // killing a process that already left must not become an unhandled error
@@ -243,6 +251,7 @@ export async function runInSandbox(run: SandboxRun): Promise<SandboxOutcome> {
       resolve({ truncated: false, logs, logsTruncated, calls, ms: Date.now() - t0, ...o });
     };
     const end = (error: { code: string; message: string }, extra: Partial<SandboxOutcome> = {}): void => finish({ ok: false, error, ...extra });
+    const overCpu = (): void => end({ code: "limit_cpu", message: `the program computed for more than ${limits.cpuMs} ms (waiting on tool calls does not count)` });
     const onAbort = (): void => end({ code: "cancelled", message: "the request was cancelled; the program was stopped" });
     if (run.signal?.aborted) {
       onAbort();
@@ -301,6 +310,25 @@ export async function runInSandbox(run: SandboxRun): Promise<SandboxOutcome> {
         run
           .onCall(server, tool, args, calls)
           .then(reply, (e: unknown) => reply({ ok: false, code: "error", message: e instanceof Error ? e.message : String(e) }));
+        return;
+      }
+      if (raw.t === "busy") {
+        if (busySince !== undefined) return;
+        const since = (busySince = Date.now());
+        // When the timer fires, messages that are already waiting are read first (setImmediate runs after them): if this
+        // process was the slow one, the child's `idle` or `done` is in that queue and the run is not killed for it.
+        cpuTimer = setTimeout(() => setImmediate(() => busySince === since && overCpu()), Math.max(0, limits.cpuMs + CPU_GRACE_MS - cpuUsedMs));
+        return;
+      }
+      if (raw.t === "idle") {
+        if (busySince === undefined) return;
+        const elapsed = Date.now() - busySince;
+        busySince = undefined;
+        if (cpuTimer) clearTimeout(cpuTimer);
+        cpuTimer = undefined;
+        // The child's own measurement leaves out the time the messages took to get here; it is used only to lower the figure.
+        cpuUsedMs += typeof raw.ms === "number" && raw.ms >= 0 && raw.ms < elapsed ? raw.ms : elapsed;
+        if (cpuUsedMs >= limits.cpuMs + CPU_GRACE_MS) overCpu(); // many short stretches the child's own check let through
         return;
       }
       if (raw.t === "log") {

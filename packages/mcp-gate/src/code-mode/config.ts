@@ -7,8 +7,8 @@ export interface CodeModeLimits {
   timeoutMs?: number;
   /**
    * Limit on the time the program itself spends computing (not waiting on a tool), in ms. Default 5000, ceiling 60000.
-   * Best-effort: it stops tight loops, but it is not checked during a native operation, so a program made of long native
-   * calls runs until `timeoutMs`. `timeoutMs` is the real bound on CPU.
+   * The engine checks it between bytecodes (which stops tight loops); the gate keeps the same clock from outside and
+   * kills the sandbox process at `cpuMs` + 500 ms, which stops a program made of long native calls.
    */
   cpuMs?: number;
   /** Memory limit of the sandbox's JavaScript heap, in bytes. Default 67108864 (64 MiB), floor 1 MiB, ceiling 512 MiB. */

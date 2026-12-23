@@ -156,6 +156,16 @@ describe("limits: the gateway process is never at risk", () => {
     const o = await run("for (;;) { try { while (true) {} } catch (e) {} }", { cpuMs: 300 });
     expect(o.error?.code).toBe("limit_cpu");
   });
+  // #137: the engine only checks its budget between bytecodes, so the parent keeps the clock as well.
+  it("a program whose time goes into long native calls is stopped by the compute budget, not the wall clock", async () => {
+    for (const source of ['const a = Array.from({ length: 3e5 }, (_, i) => ({ i, s: "v" + i })); for (;;) { JSON.parse(JSON.stringify(a)) }', "for (;;) new Array(5e6).fill(0).indexOf(1)"]) {
+      const t0 = Date.now();
+      const o = await run(source, { cpuMs: 400, timeoutMs: 15_000 });
+      expect(o.error?.code).toBe("limit_cpu");
+      expect(o.error?.message).toBe("the program computed for more than 400 ms (waiting on tool calls does not count)");
+      expect(Date.now() - t0).toBeLessThan(10_000);
+    }
+  });
   it("waiting on tool calls does not use the compute budget", async () => {
     const o = await run("await gate.srv.slow({}); return 1", { cpuMs: 200 }, async () => {
       await new Promise((r) => setTimeout(r, 700));
@@ -282,6 +292,77 @@ describe("the child process's own permissions (what a breakout of the engine wou
     } finally {
       server.close();
     }
+  });
+});
+
+// #139: the parent refuses oversized arguments too, but only after it has received and parsed the whole message.
+describe("oversized calls are refused inside the sandbox process, before anything is sent to the gateway", () => {
+  /** Start the real child the way the parent does and collect everything it sends, answering its calls with `{}`. */
+  async function rawRun(source: string, limits: Partial<ResolvedLimits> = {}): Promise<Array<Record<string, any>>> {
+    const { script, execArgv } = await sandboxExecArgv();
+    const l = { ...CODE_MODE_DEFAULTS, ...limits };
+    const child = fork(script, [], { ...SANDBOX_FORK_OPTIONS, stdio: [...SANDBOX_FORK_OPTIONS.stdio], execArgv });
+    const seen: Array<Record<string, any>> = [];
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("the child did not finish")), 30_000);
+        child.on("exit", (code, signal) => reject(new Error(`the child ended early (${signal ?? code})`)));
+        child.on("message", (m: Record<string, any>) => {
+          seen.push(m);
+          if (m.t === "ready") child.send({ t: "run", source, manifest, limits: { memoryBytes: l.memoryBytes, cpuMs: l.cpuMs, maxStackBytes: 512 * 1024, maxLogBytes: l.maxLogBytes, maxResultBytes: l.maxResultBytes, maxCalls: l.maxCalls, maxCallResultBytes: l.maxCallResultBytes } });
+          else if (m.t === "call") child.send({ t: "reply", id: m.id, ok: true, json: "{}" });
+          else if (m.t === "done") {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      });
+    } finally {
+      child.removeAllListeners();
+      child.kill("SIGKILL");
+    }
+    return seen;
+  }
+  const sizeOf = (m: Record<string, any>) => JSON.stringify(m).length;
+
+  it("arguments over the limit never leave the child; the program gets too_large", async () => {
+    const seen = await rawRun('const big = "x".repeat(3e6); try { await gate.srv.echo({ big }) } catch (e) { return [e.code, e.message] }');
+    expect(seen.filter((m) => m.t === "call").length).toBe(0);
+    const done = seen.find((m) => m.t === "done")!;
+    expect(JSON.parse(done.result)).toEqual(["too_large", "the arguments of srv.echo are larger than 1000000 bytes"]);
+    expect(Math.max(...seen.map(sizeOf))).toBeLessThan(10_000);
+  });
+  it("arguments under the limit still go through", async () => {
+    const seen = await rawRun('const s = "x".repeat(5e5); await gate.srv.echo({ s }); return 1');
+    expect(seen.filter((m) => m.t === "call").map((m) => [m.server, m.tool, m.args.length])).toEqual([["srv", "echo", 5e5 + 8]]);
+  });
+  it("a huge tool or server name is cut before it is reported, and does not crash the child", async () => {
+    for (const source of ['const big = "n".repeat(4e6); try { await gate.srv[big]({}) } catch (e) { return [e.code, e.message.length] }', 'const big = "n".repeat(4e6); try { await gate[big].echo({}) } catch (e) { return [e.code, e.message.length] }']) {
+      const seen = await rawRun(source);
+      const done = seen.find((m) => m.t === "done")!;
+      expect(done.ok, JSON.stringify(done).slice(0, 300)).toBe(true);
+      const [code, length] = JSON.parse(done.result) as [string, number];
+      expect(code).toBe("unknown_tool");
+      expect(length).toBeLessThan(1000);
+      expect(Math.max(...seen.map(sizeOf))).toBeLessThan(10_000);
+      // the attempt is still reported (so the gate can audit it), under a shortened name that says how long it was
+      const calls = seen.filter((m) => m.t === "call");
+      expect(calls.length).toBe(1);
+      expect(`${calls[0]!.server}.${calls[0]!.tool}`).toMatch(/n{200}\.\.\. \(4000000 characters\)/);
+    }
+  });
+  it("a real tool with a very long name is still callable", async () => {
+    const long = "t".repeat(400);
+    let seenTool = "";
+    const o = await runInSandbox({ source: `return await gate.srv[${JSON.stringify(long)}]({ a: 1 })`, manifest: { srv: [long] }, limits: CODE_MODE_DEFAULTS, onCall: async (_s, t) => ((seenTool = t), { ok: true, json: "7" }) });
+    expect(result(o)).toBe(7);
+    expect(seenTool).toBe(long);
+  });
+  it("through the parent: onCall is never invoked for oversized arguments, and the run carries on", async () => {
+    let called = 0;
+    const o = await run('const big = "x".repeat(3e6); let codes = []; for (let i = 0; i < 3; i++) { try { await gate.srv.echo({ big }) } catch (e) { codes.push(e.code) } } return [codes, (await gate.srv.echo({ ok: 1 })).args]', {}, async (_s, t, a) => (called++, { ok: true, json: JSON.stringify({ tool: t, args: JSON.parse(a) }) }));
+    expect(result(o)).toEqual([["too_large", "too_large", "too_large"], { ok: 1 }]);
+    expect(called).toBe(1);
   });
 });
 

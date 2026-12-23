@@ -99,6 +99,49 @@ describe("redact flags and defaultReplacement", () => {
     const i = redact([{ pattern: "tok", flags: "i" }], { defaultReplacement: "[r]" });
     expect(await i({} as never, async () => "a TOK b")).toBe("a [r] b");
   });
+  // #140: what an operation rejects with is content too.
+  describe("an error the operation rejects with", () => {
+    class UpstreamError extends Error {
+      constructor(message: string, readonly code: number, readonly data?: unknown, options?: ErrorOptions) {
+        super(message, options);
+        this.name = "UpstreamError";
+      }
+    }
+    const i = redact([{ pattern: "tok-\\d+" }]);
+    const caught = (e: unknown) => i({} as never, async () => Promise.reject(e)).then(() => undefined, (x: unknown) => x);
+
+    it("has its message, data, stack and cause redacted, and stays the same class with the same code", async () => {
+      const original = new UpstreamError("bad tok-123", -32603, { detail: ["tok-456", 7] }, { cause: new Error("inner tok-789") });
+      const e = (await caught(original)) as UpstreamError;
+      expect(e).toBeInstanceOf(UpstreamError);
+      expect(e).not.toBe(original);
+      expect([e.name, e.code, e.message, e.data]).toEqual(["UpstreamError", -32603, "bad [REDACTED]", { detail: ["[REDACTED]", 7] }]);
+      expect((e.cause as Error).message).toBe("inner [REDACTED]");
+      expect(`${e.stack} ${(e.cause as Error).stack} ${JSON.stringify(e)}`).not.toMatch(/tok-\d/);
+      expect(original.message).toBe("bad tok-123"); // the caller's own object is not edited
+    });
+    it("is passed on untouched when no rule matches", async () => {
+      const original = new UpstreamError("nothing to hide", -32603, { n: 1 });
+      expect(await caught(original)).toBe(original);
+    });
+    it("is redacted when it is a string or a plain object", async () => {
+      expect(await caught("raw tok-1")).toBe("raw [REDACTED]");
+      expect(await caught({ message: "raw tok-2", code: 5 })).toEqual({ message: "raw [REDACTED]", code: 5 });
+    });
+    it("a platform error whose fields are getters (an AbortError) comes out readable, with its name and code", async () => {
+      const e = (await caught(new DOMException("aborted while sending tok-77", "AbortError"))) as Error & { code: number };
+      expect([e.name, e.message, e.code]).toEqual(["AbortError", "aborted while sending [REDACTED]", 20]);
+      expect(e).toBeInstanceOf(Error);
+    });
+    it("an object that is not an Error keeps its identity when nothing matches", async () => {
+      const thrown = { message: "plain", code: 5 };
+      expect(await caught(thrown)).toBe(thrown);
+    });
+    it("a list operation's error is redacted as well (only its result is left alone)", async () => {
+      const e = (await i({ kind: "list" } as never, async () => Promise.reject(new Error("listing failed tok-9"))).then(() => undefined, (x: unknown) => x)) as Error;
+      expect(e.message).toBe("listing failed [REDACTED]");
+    });
+  });
   it("validation accepts valid flags and rejects bad ones", () => {
     expect(() => validateGateConfig({ upstreams, redact: [{ pattern: "x", flags: "gimsu" }] })).not.toThrow();
     expect(() => validateGateConfig({ upstreams, redact: [{ pattern: "x", flags: "q" }] })).toThrow(/flags.*redact rule #0/);

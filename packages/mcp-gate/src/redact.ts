@@ -1,5 +1,6 @@
 // DLP redaction — a RequestInterceptor that rewrites matching substrings in every result
-// (tool content, resource text, structured output) before it reaches the agent. This is
+// (tool content, resource text, structured output) and in the message and data of an error an
+// upstream answered with, before either reaches the agent. This is
 // the one piece the gate adds beyond mcp-query's stock interceptors.
 
 import { isInputRequiredResult, isTaskShaped, type RequestInterceptor } from "@johnhenry/mcp-query";
@@ -37,20 +38,67 @@ function compile(rules: RedactRule[], options?: RedactOptions): Compiled[] {
   });
 }
 
-function redactDeep(value: unknown, rules: Compiled[]): unknown {
+function redactDeep(value: unknown, rules: Compiled[], seen?: { changed: boolean }): unknown {
   if (typeof value === "string") {
     let s = value;
     for (const r of rules) s = s.replace(r.re, r.replacement);
+    if (seen && s !== value) seen.changed = true;
     return s;
   }
-  if (Array.isArray(value)) return value.map((v) => redactDeep(v, rules));
+  if (Array.isArray(value)) return value.map((v) => redactDeep(v, rules, seen));
   if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return value; // raw bytes: see redact() for skill files
   if (value && typeof value === "object") {
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) out[k] = redactDeep(v, rules);
+    for (const [k, v] of Object.entries(value)) out[k] = redactDeep(v, rules, seen);
     return out;
   }
   return value;
+}
+
+/** How far down a chain of `cause`s an error is rewritten; deeper causes are dropped rather than passed on unread. */
+const MAX_CAUSE_DEPTH = 4;
+
+/**
+ * What a failed operation rejected with, with the rules applied to the text a consumer can read: `message`, `data`,
+ * `stack` (it repeats the message) and `cause`. An Error stays the same class with the same `code`, `name` and other
+ * fields, so `instanceof` checks, the circuit breaker and the wire error code are unaffected. When no rule matches,
+ * the original error is returned as it is.
+ */
+function redactError(e: unknown, rules: Compiled[], depth = 0): unknown {
+  const seen = { changed: false };
+  if (!(e instanceof Error)) {
+    if (typeof e !== "string" && (e === null || typeof e !== "object")) return e;
+    const scrubbed = redactDeep(e, rules, seen);
+    return seen.changed ? scrubbed : e;
+  }
+  const fields: Record<string, unknown> = {};
+  for (const k of ["message", "stack", "data"] as const) {
+    const v = (e as unknown as Record<string, unknown>)[k];
+    if (v !== undefined) fields[k] = redactDeep(v, rules, seen);
+  }
+  if (e.cause !== undefined) {
+    fields.cause = depth >= MAX_CAUSE_DEPTH ? undefined : redactError(e.cause, rules, depth + 1);
+    if (fields.cause !== e.cause) seen.changed = true;
+  }
+  if (!seen.changed) return e;
+  const out = Object.create(Object.getPrototypeOf(e) as object) as Error;
+  Object.defineProperties(out, Object.getOwnPropertyDescriptors(e));
+  for (const [k, value] of Object.entries(fields)) {
+    Object.defineProperty(out, k, { value, writable: true, configurable: true, enumerable: Object.getOwnPropertyDescriptor(e, k)?.enumerable ?? false });
+  }
+  try {
+    // A platform error (a DOMException) reads `name` and `code` through getters that refuse a copy.
+    void out.name;
+    void (out as { code?: unknown }).code;
+  } catch {
+    const plain = new Error(String(fields.message ?? ""), fields.cause !== undefined ? { cause: fields.cause } : undefined);
+    plain.name = e.name;
+    const code = (e as { code?: unknown }).code;
+    if (code !== undefined) (plain as { code?: unknown }).code = code;
+    if (typeof fields.stack === "string") plain.stack = fields.stack;
+    return plain;
+  }
+  return out;
 }
 
 function redactTrackedDeep(value: unknown, rules: Compiled[], path: string, changed: string[]): unknown {
@@ -101,7 +149,13 @@ function redactTask(result: unknown, rules: Compiled[]): unknown {
 export function redact(rules: RedactRule[], options?: RedactOptions): RequestInterceptor {
   const compiled = compile(rules, options);
   return async (op, next) => {
-    const result = await next(op);
+    let result: unknown;
+    try {
+      result = await next(op);
+    } catch (e) {
+      // An upstream can put anything in the message (and `data`) of a JSON-RPC error: it is content too (#140).
+      throw redactError(e, compiled);
+    }
     // Catalog views are not content (a pattern must not rewrite a tool name the router resolves).
     if (op.kind === "list") return result;
     // Skills are never redacted (owner decision, #82): a skill file's manifest digest covers its exact
