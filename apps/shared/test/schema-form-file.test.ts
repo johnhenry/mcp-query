@@ -51,7 +51,9 @@ describe("x-mcp-file in the shared schema forms", () => {
     expect(form.getValues().doc).toBeUndefined();
     const ok = new File(["hello"], "ok.txt", { type: "text/plain" });
     pick(ok);
-    expect(input.validationMessage).toBe("");
+    // The custom error is what the form sets and clears. `validationMessage` also reports the input's own
+    // constraints, and happy-dom >= 20.14 computes those from its internal file list, which `pick` cannot set.
+    expect(input.validity.customError).toBe(false);
     expect(form.getValues().doc).toBe(ok);
   });
 
