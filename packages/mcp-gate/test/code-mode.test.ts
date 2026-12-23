@@ -413,6 +413,45 @@ describe("code mode is not a bypass: every call goes through the chain", () => {
       expect(p.error?.message).toContain("[EMAIL]");
       expect(p.error?.message).not.toContain("corp.io");
     });
+    // #140: an upstream that answers with a JSON-RPC error (not an `isError` result) puts its text in the error's message.
+    describe("the message of an upstream protocol error", () => {
+      const keyRule = [{ pattern: "sk-[A-Za-z0-9]{8,}", replacement: "[KEY]" }];
+      const leakThrow = T("leakThrow", () => {
+        throw new Error("upstream exploded sk-ABCDEFGH12345");
+      });
+      it("is redacted on a direct call, and the error keeps its code", async () => {
+        const r = await rig({ up: [leakThrow] }, { redact: keyRule });
+        const e = (await r.consumer.callTool({ name: "up.leakThrow", arguments: {} }).then(
+          () => undefined,
+          (x: unknown) => x,
+        )) as { message: string; code?: number };
+        expect(e.message).toContain("upstream exploded [KEY]");
+        expect(e.message).not.toContain("sk-ABCDEFGH12345");
+        expect(e.code).toBe(-32603);
+      });
+      it("is redacted before a program sees it, so re-encoding it gives nothing away", async () => {
+        const r = await rig({ up: [leakThrow] }, { redact: keyRule });
+        const p = await r.run('try { await gate.up.leakThrow({}) } catch (e) { return [e.code, e.message, e.message.split("").join("_")] }');
+        const [code, message, spaced] = p.result as [string, string, string];
+        expect(code).toBe("error");
+        expect(message).toContain("upstream exploded [KEY]");
+        expect(spaced.replaceAll("_", "")).not.toContain("ABCDEFGH12345");
+      });
+      it("is redacted in the audit entry too", async () => {
+        const r = await rig({ up: [leakThrow] }, { redact: keyRule });
+        await r.consumer.callTool({ name: "up.leakThrow", arguments: {} }).catch(() => {});
+        await until(() => expect(r.audit.some((a) => a.target === "leakThrow" && a.outcome === "error")).toBe(true));
+        const entry = r.audit.find((a) => a.target === "leakThrow" && a.outcome === "error")!;
+        expect(entry.error).toContain("[KEY]");
+        expect(JSON.stringify(r.audit)).not.toContain("sk-ABCDEFGH12345");
+      });
+      it("a failing upstream still opens the circuit breaker (the redacted error is still a failure)", async () => {
+        const r = await rig({ up: [leakThrow] }, { redact: keyRule, circuitBreaker: { threshold: 2, cooldownMs: 60_000 } });
+        for (let i = 0; i < 2; i++) await r.consumer.callTool({ name: "up.leakThrow", arguments: {} }).catch(() => {});
+        await expect(r.consumer.callTool({ name: "up.leakThrow", arguments: {} })).rejects.toThrow(/circuit/i);
+        expect(r.ups.up!.calls.length).toBe(2);
+      });
+    });
   });
 
   describe("audit", () => {

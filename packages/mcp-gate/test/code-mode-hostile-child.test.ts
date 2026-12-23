@@ -19,7 +19,7 @@ vi.mock("node:child_process", async (orig) => {
     },
   };
 });
-import { runInSandbox, type SandboxRun } from "../src/code-mode/sandbox.js";
+import { CPU_GRACE_MS, runInSandbox, type SandboxRun } from "../src/code-mode/sandbox.js";
 import { resolveCodeMode } from "../src/code-mode/config.js";
 
 const limits = resolveCodeMode(true)!.limits;
@@ -110,5 +110,67 @@ describe("a hostile child cannot widen what the parent does", () => {
     release({ ok: true, json: "1" });
     await tick();
     expect(c.sent.filter((m) => m.t === "reply")).toHaveLength(0);
+  });
+
+  // #137: the parent's own compute clock. (The real child reports `busy` before it enters the engine and `idle` after.)
+  describe("the compute budget is kept by the parent too", () => {
+    const cpu = { ...limits, cpuMs: 200, timeoutMs: 20_000 };
+    it("a child that says it is computing and then goes quiet is killed with limit_cpu, well before the wall clock", async () => {
+      const { c, p } = await start({ limits: cpu });
+      const t0 = Date.now();
+      c.emit("message", { t: "busy" });
+      const o = await p;
+      expect(o.error).toEqual({ code: "limit_cpu", message: "the program computed for more than 200 ms (waiting on tool calls does not count)" });
+      expect(Date.now() - t0).toBeGreaterThanOrEqual(200);
+      expect(Date.now() - t0).toBeLessThan(5000);
+      expect(c.killed).toContain("SIGKILL");
+    });
+    it("stretches of computing add up; the waits between them do not count", async () => {
+      const { c, p } = await start({ limits: { ...cpu, cpuMs: 300 } });
+      let over = false;
+      void p.then(() => (over = true));
+      // 150 ms stretches of computing with 400 ms waits. The budget (300 ms, plus the grace) covers three of them and
+      // 1.2 s of waiting, which is free; the run ends in the fourth.
+      for (let i = 0; i < 3; i++) {
+        c.emit("message", { t: "busy" });
+        await tick(150);
+        c.emit("message", { t: "idle", ms: 150 });
+        await tick(400);
+        expect(over).toBe(false);
+      }
+      const t0 = Date.now();
+      c.emit("message", { t: "busy" });
+      const o = await p;
+      expect(o.error?.code).toBe("limit_cpu");
+      expect(Date.now() - t0).toBeLessThan(CPU_GRACE_MS + 300); // not a fresh allowance: only what was left
+    });
+    it("short stretches that the child keeps reporting cannot run past the budget either", async () => {
+      const { c, p } = await start({ limits: cpu });
+      for (let i = 0; i < 40; i++) {
+        c.emit("message", { t: "busy" });
+        await tick(40);
+        c.emit("message", { t: "idle" }); // no figure: the parent's own measurement is used
+      }
+      expect((await p).error?.code).toBe("limit_cpu");
+    });
+    it("a child cannot buy time by under-reporting forever: only the stretch it is in is on its word", async () => {
+      // `idle` with a tiny figure lowers what is counted, but a stretch that never ends is still timed here.
+      const { c, p } = await start({ limits: cpu });
+      c.emit("message", { t: "busy" });
+      await tick(50);
+      c.emit("message", { t: "idle", ms: 0 });
+      c.emit("message", { t: "idle", ms: -5 }); // ignored: not computing
+      c.emit("message", { t: "busy" });
+      c.emit("message", { t: "busy" }); // ignored: already computing
+      expect((await p).error?.code).toBe("limit_cpu");
+    });
+    it("a run that finishes inside the budget is not affected, and the timer does not outlive it", async () => {
+      const { c, p } = await start({ limits: cpu });
+      c.emit("message", { t: "busy" });
+      c.emit("message", { t: "done", ok: true, result: "1" });
+      expect((await p).ok).toBe(true);
+      await tick(cpu.cpuMs + CPU_GRACE_MS + 200); // past the budget and the grace: nothing fires on the finished run
+      expect(c.killed).toEqual(["SIGKILL"]);
+    });
   });
 });

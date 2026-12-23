@@ -9,6 +9,14 @@
 
 import { getQuickJS } from "quickjs-emscripten";
 
+// The same limit the parent applies (./sandbox.ts, MAX_ARGS_BYTES). It is checked here first, so arguments over it are
+// never serialized onto the IPC channel and the gateway never has to receive and parse them.
+const MAX_ARGS_BYTES = 1_000_000;
+// Longest server or tool name sent to the parent. Longer ones can only be names that do not exist (a program may read
+// any property of `gate`); the bootstrap cuts them to this before reporting, and hostCall refuses anything longer.
+const MAX_NAME_CHARS = 200;
+const MAX_REPORTED_NAME_CHARS = MAX_NAME_CHARS + 40; // room for the "... (N characters)" the bootstrap appends
+
 interface Limits {
   memoryBytes: number;
   cpuMs: number;
@@ -29,7 +37,8 @@ const send: Send = (m) => {
 // closure, so a program that overwrites JSON or Object cannot break the call plumbing.
 const BOOTSTRAP = `(function (manifestJson, hostCall, hostLog, hostDone) {
   "use strict";
-  const JSONparse = JSON.parse, JSONstringify = JSON.stringify, defineProperty = Object.defineProperty, freeze = Object.freeze, keys = Object.keys, isArray = Array.isArray, mapOf = Function.prototype.call.bind(Array.prototype.map), joinOf = Function.prototype.call.bind(Array.prototype.join);
+  const MAX_NAME = ${MAX_NAME_CHARS};
+  const JSONparse = JSON.parse, JSONstringify = JSON.stringify, defineProperty = Object.defineProperty, freeze = Object.freeze, keys = Object.keys, isArray = Array.isArray, mapOf = Function.prototype.call.bind(Array.prototype.map), joinOf = Function.prototype.call.bind(Array.prototype.join), sliceOf = Function.prototype.call.bind(String.prototype.slice);
   const manifest = JSONparse(manifestJson);
   const fail = (code, message) => { const e = new Error(message); e.code = code; return e; };
   const call = async (server, tool, args) => {
@@ -43,11 +52,15 @@ const BOOTSTRAP = `(function (manifestJson, hostCall, hostLog, hostDone) {
   const names = (o) => { const all = keys(o); return all.slice(0, 20).join(", ") + (all.length > 20 ? ", ... (" + all.length + " in all)" : ""); };
   // Reading a name that is not there is an error that says what is: a typo, or a tool the gate hides, looks the same.
   // The attempt is also reported to the host (as a call it refuses, which counts toward the call limit), so the gate can audit it.
+  // A name that is not there is cut before it is reported or quoted: a program can read any property name, however long.
+  const short = (k) => k.length > MAX_NAME ? sliceOf(k, 0, MAX_NAME) + "... (" + k.length + " characters)" : k;
   const guarded = (target, describeMissing, report) => new Proxy(target, {
     get(t, k, receiver) {
       if (typeof k === "symbol" || k === "then" || k === "toJSON" || k in t) return Reflect.get(t, k, receiver);
-      try { report(String(k)); } catch (e) { /* the report is best effort */ }
-      throw fail("unknown_tool", describeMissing(String(k)));
+      const name = short(k);
+      // (a cut name that happens to be a real one is not reported: a report is a call the host refuses, and that one it would run)
+      try { if (name === k || !(name in t)) report(name); } catch (e) { /* the report is best effort */ }
+      throw fail("unknown_tool", describeMissing(name));
     },
   });
   const gate = {};
@@ -115,6 +128,10 @@ async function run(source: string, manifest: Record<string, string[]>, limits: L
   rt.setMaxStackSize(limits.maxStackBytes);
 
   // CPU budget: only time spent inside the VM counts (a program waiting on a tool call is not computing).
+  // The engine asks the interrupt handler only between bytecodes, so one long native operation (a big JSON.parse, an
+  // Array.prototype.fill) is never interrupted. The parent therefore keeps the same clock: it is told when a slice
+  // starts and ends, and kills this process if a slice takes the run over the budget (#137). The `busy` message is
+  // written to the IPC channel before the VM is entered, so it arrives even though this thread then stops answering.
   let busy = 0;
   let sliceStart = 0;
   let inSlice = false;
@@ -122,11 +139,14 @@ async function run(source: string, manifest: Record<string, string[]>, limits: L
   const slice = <T>(f: () => T): T => {
     inSlice = true;
     sliceStart = Date.now();
+    send({ t: "busy" });
     try {
       return f();
     } finally {
-      busy += Date.now() - sliceStart;
+      const ms = Date.now() - sliceStart;
+      busy += ms;
       inSlice = false;
+      send({ t: "idle", ms });
     }
   };
 
@@ -157,19 +177,36 @@ async function run(source: string, manifest: Record<string, string[]>, limits: L
     send({ t: "log", line, ...(logCut ? { cut: true } : {}) });
   });
 
+  // No name the parent could accept is longer than this: the longest real one, or a cut unknown one.
+  const longestName = Math.max(MAX_REPORTED_NAME_CHARS, ...Object.entries(manifest).flatMap(([server, tools]) => [server.length, ...tools.map((t) => t.length)]));
+
+  // A string's length, read from its handle: the string itself is not copied out of the VM.
+  const lengthOf = (h: Parameters<typeof vm.getString>[0]): number => {
+    const l = vm.getProp(h, "length");
+    const n = vm.getNumber(l);
+    l.dispose();
+    return n;
+  };
+
   const hostCall = vm.newFunction("hostCall", (serverH, toolH, argsH) => {
     const d = vm.newPromise();
-    const server = vm.getString(serverH);
-    const tool = vm.getString(toolH);
-    const args = vm.getString(argsH);
-    calls++;
-    if (calls > limits.maxCalls) {
-      exceededCalls = true;
-      const h = vm.newString(JSON.stringify({ e: { code: "limit_calls", message: `a run may make at most ${limits.maxCalls} tool calls` } }));
+    const refuse = (code: string, message: string) => {
+      const h = vm.newString(JSON.stringify({ e: { code, message } }));
       d.resolve(h);
       h.dispose();
       return d.handle;
+    };
+    calls++;
+    if (calls > limits.maxCalls) {
+      exceededCalls = true;
+      return refuse("limit_calls", `a run may make at most ${limits.maxCalls} tool calls`);
     }
+    // Sizes first, from the handles: nothing over a limit is copied out of the VM or sent to the parent.
+    if (lengthOf(serverH) > longestName || lengthOf(toolH) > longestName) return refuse("unknown_tool", "that tool is not available to this program");
+    const server = vm.getString(serverH);
+    const tool = vm.getString(toolH);
+    if (lengthOf(argsH) > MAX_ARGS_BYTES) return refuse("too_large", `the arguments of ${server}.${tool} are larger than ${MAX_ARGS_BYTES} bytes`);
+    const args = vm.getString(argsH);
     const id = ++nextId;
     pending.set(id, d);
     send({ t: "call", id, server, tool, args });
