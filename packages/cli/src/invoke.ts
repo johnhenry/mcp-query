@@ -19,7 +19,7 @@ import type { JSONSchema } from "../../mcp-contract/src/schema.js";
 // `mcp-bench --call` / `mcp-record --call`); re-exported here for existing importers.
 export { parseCallExpr } from "../../mcp-contract/src/index.js";
 import { formatResult, toolSignature, type OutputMode, type ToolLike } from "./format.js";
-import { opSkill, opSkills, opTasks } from "./extension-verbs.js";
+import { opEvents, opSkill, opSkills, opTasks } from "./extension-verbs.js";
 
 const log = (s: string): void => console.log(s);
 
@@ -46,6 +46,8 @@ export interface InvokeFlags {
   answers?: string[];
   /** `--file <ref>` (skill): which file of the skill to read. Default SKILL.md. */
   file?: string;
+  /** `--cursor <c>` (events): the cursor a previous poll printed. Absent: the server starts from now. */
+  cursor?: string;
   /** `--era legacy|auto`: `auto` (default) tries server/discover first (2026-07-28) and falls back to the initialize handshake; `legacy` skips the probe. A registry entry's `era` applies when this is unset. */
   era?: string;
 }
@@ -298,3 +300,5 @@ export const skills = (serverRef: string | undefined, f: InvokeFlags): Promise<v
 export const skill = (serverRef: string | undefined, uri: string, f: InvokeFlags): Promise<void> => oneShot(serverRef, f, undefined, (c) => opSkill(c, uri, f));
 export const tasks = (serverRef: string | undefined, sub: string | undefined, taskId: string | undefined, f: InvokeFlags): Promise<void> =>
   oneShot(serverRef, f, undefined, (c) => opTasks(c, sub, taskId, f));
+export const events = (serverRef: string | undefined, name: string | undefined, argTokens: string[], f: InvokeFlags): Promise<void> =>
+  oneShot(serverRef, f, undefined, (c) => opEvents(c, name, argTokens, f));

@@ -4,7 +4,7 @@ import { MockMCPServer, type MockToolContext } from "../../mcp-query/src/testing
 import { TASKS_EXT } from "../../mcp-query/src/core/tasksExt.js";
 import { helpText, parseClient } from "../src/cli.js";
 import { opCall, opPrompt } from "../src/invoke.js";
-import { InputRequiredError, answerFor, opSkill, opSkills, opTasks, parseAnswers, resolveSkillFile, runRounds } from "../src/extension-verbs.js";
+import { InputRequiredError, answerFor, opEvents, opSkill, opSkills, opTasks, parseAnswers, resolveSkillFile, runRounds } from "../src/extension-verbs.js";
 
 afterEach(() => vi.restoreAllMocks());
 function logs(): string[] {
@@ -182,5 +182,84 @@ describe("tasks get / cancel", () => {
     await expect(opTasks(c, "list", "x", {})).rejects.toThrow(/usage/);
     await c.close();
     mock.close();
+  });
+});
+
+describe("events (io.modelcontextprotocol/events, poll delivery)", () => {
+  const spec = () => ({
+    events: {
+      types: [
+        { name: "incident.created", description: "A new incident", inputSchema: { type: "object", properties: { severity: { type: "string" } } }, match: (d: Record<string, unknown>, a: Record<string, unknown>) => a.severity === undefined || d.severity === a.severity },
+        { name: "deploy.finished", delivery: ["poll", "push"] },
+      ],
+      nextPollMs: 0,
+    },
+  });
+
+  it("--cursor is reserved on events only, and the help text lists the verb", () => {
+    expect(parseClient(["srv", "incident.created", "--cursor", "c1", "severity=P1"], "events")).toMatchObject({ flags: { cursor: "c1" }, rest: ["srv", "incident.created", "severity=P1"] });
+    expect(parseClient(["srv", "t", "--cursor", "c1"], "call").rest).toEqual(["srv", "t", "--cursor", "c1"]);
+    expect(helpText()).toContain("events");
+    expect(helpText()).toContain("--cursor");
+  });
+
+  it("lists a server's event types", async () => {
+    const out = logs();
+    const mock = new MockMCPServer(spec(), { era: "modern" });
+    const c = await connect(mock);
+    await opEvents(c, undefined, [], {});
+    const text = out.join("\n");
+    expect(text).toContain("incident.created");
+    expect(text).toContain("A new incident");
+    expect(text).toMatch(/deploy\.finished\s+poll, push/);
+    out.length = 0;
+    await opEvents(c, undefined, [], { json: true });
+    expect(JSON.parse(out.join("\n")).map((e: { name: string }) => e.name)).toEqual(["incident.created", "deploy.finished"]);
+    await c.close();
+  });
+
+  it("polls once: the first poll gives a cursor, a poll from that cursor gives the events since, filtered by the arguments", async () => {
+    const out = logs();
+    const mock = new MockMCPServer(spec(), { era: "modern" });
+    const c = await connect(mock);
+    await opEvents(c, "incident.created", [], { json: true });
+    const first = JSON.parse(out.join("\n")) as { events: unknown[]; cursor: string };
+    expect(first.events).toEqual([]);
+    expect(typeof first.cursor).toBe("string");
+
+    mock.events!.emit("incident.created", { severity: "P1", title: "db down" });
+    mock.events!.emit("incident.created", { severity: "P3", title: "typo" });
+    out.length = 0;
+    await opEvents(c, "incident.created", ["severity=P1"], { cursor: first.cursor });
+    const text = out.join("\n");
+    expect(text).toContain("db down");
+    expect(text).not.toContain("typo");
+    expect(text).toMatch(/cursor: \S+/);
+    expect(mock.events!.polls.at(-1)).toMatchObject({ name: "incident.created", arguments: { severity: "P1" }, cursor: first.cursor });
+    await c.close();
+  });
+
+  it("says so when the server dropped events before the cursor (truncated), and reports an unknown event type as an error", async () => {
+    const out = logs();
+    const mock = new MockMCPServer(spec(), { era: "modern" });
+    const c = await connect(mock);
+    await opEvents(c, "incident.created", [], { json: true });
+    const { cursor } = JSON.parse(out.join("\n")) as { cursor: string };
+    mock.events!.emit("incident.created", { title: "one" });
+    mock.events!.emit("incident.created", { title: "two" });
+    mock.events!.truncate(0);
+    out.length = 0;
+    await opEvents(c, "incident.created", [], { cursor });
+    expect(out.join("\n")).toMatch(/truncated/);
+    await expect(opEvents(c, "no.such.event", [], {})).rejects.toThrow();
+    await c.close();
+  });
+
+  it("explains a server without the extension", async () => {
+    logs();
+    const mock = new MockMCPServer({ tools: [] }, { era: "modern" });
+    const c = await connect(mock);
+    await expect(opEvents(c, undefined, [], {})).rejects.toThrow(/io\.modelcontextprotocol\/events/);
+    await c.close();
   });
 });

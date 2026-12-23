@@ -5,7 +5,7 @@
 //             → delegate to the existing per-tool CLI (lazy-loaded).
 //   Registry  add · servers(ls) · remove(rm) · get · import · login · logout
 //             → a named catalog of MCP servers (.mcp.json / ~/.mcp-query/servers.json).
-//   Client    tools · call · read · prompt · ping · skills · skill · tasks
+//   Client    tools · call · read · prompt · ping · skills · skill · tasks · events
 //             → drive a live server (registered name | URL | inline flags).
 //
 //   mcp-query lint everything                     # tool verb, by registered name
@@ -39,7 +39,7 @@ import { addFromCard, addFromDomain, showCard } from "./discovery-verbs.js";
 import { request, daemonStatus, daemonStop, daemonStart } from "./daemon/client.js";
 import type { DaemonRequest } from "./daemon/protocol.js";
 
-const CLIENT_VERBS = ["tools", "call", "read", "prompt", "ping", "skills", "skill", "tasks", "session"] as const;
+const CLIENT_VERBS = ["tools", "call", "read", "prompt", "ping", "skills", "skill", "tasks", "events", "session"] as const;
 const REGISTRY_VERBS: Record<string, string> = {
   add: "Register a server (stdio command or http/sse url)",
   servers: "List registered servers (alias: ls)",
@@ -59,6 +59,7 @@ const CLIENT_DESCRIBE: Record<string, string> = {
   skills: "List a server's skills (io.modelcontextprotocol/skills)",
   skill: "Read a skill file, verified against its manifest (<server> <uri> [--file <ref>])",
   tasks: "Inspect or cancel a task: tasks get|cancel <server> <taskId>",
+  events: "List a server's event types, or poll one once: events <server> [<name> [key=value …] [--cursor <c>]]",
   session: "Open an interactive REPL holding one live connection",
 };
 
@@ -131,6 +132,7 @@ export function helpText(): string {
     section("Client flags", [
       ["--answer key=value", "call/prompt: answer an input_required round (repeatable; key = request key or form field). Needs a 2026-07-28 server; without it, pending requests are printed and the exit code is 1"],
       ["--file <ref>", "skill: file within the skill to read (default SKILL.md)"],
+      ["--cursor <c>", "events: poll from the cursor a previous poll printed (without it the server starts from now and returns only a cursor)"],
       ["--era auto|legacy", "auto (default): probe server/discover first, fall back to initialize (the probe is bounded; a stdio server is spawned one extra time). legacy: initialize only, no probe. A registry entry's `era` applies when unset"],
     ]),
     "",
@@ -150,6 +152,8 @@ export function helpText(): string {
     "  mcp-query skills docs-server",
     "  mcp-query skill docs-server skill://pdf-tools/SKILL.md --file references/GUIDE.md",
     "  mcp-query tasks get linear task-1",
+    "  mcp-query events ops                                     # event types (events/list)",
+    "  mcp-query events ops incident.created severity=P1 --cursor c42   # one events/poll",
     "  mcp-query call linear delete_repo --answer confirm=true   # answer an input_required round (name or form field)",
     "",
   ].join("\n");
@@ -365,6 +369,8 @@ export function parseClient(argv: string[], verb?: string): ClientParse {
       (f.answers ??= []).push(argv[++i] ?? "");
     } else if (a === "--file" && verb === "skill") {
       f.file = argv[++i] ?? "";
+    } else if (a === "--cursor" && verb === "events") {
+      f.cursor = argv[++i] ?? "";
     } else if (a.startsWith("--") && CLIENT_BOOL_FLAGS.has(a.slice(2))) {
       const key = a.slice(2);
       if (key === "json") f.json = true;
@@ -446,6 +452,8 @@ async function runClient(verb: string, argv: string[]): Promise<void> {
       if (!name) throw new Error("usage: mcp-query prompt <server> <name> [args…]");
       return client.prompt(serverRef, name, tokens, f);
     }
+    case "events":
+      return client.events(serverRef, tokens.shift(), tokens, f);
     default:
       throw new Error(`unknown client verb "${verb}"`);
   }
