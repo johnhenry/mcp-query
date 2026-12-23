@@ -18,10 +18,10 @@ import { MCPClient } from "@johnhenry/mcp-query";
 import { mcpqToolQueryOptions } from "@johnhenry/mcp-query-tanstack";
 
 const queryClient = new QueryClient();
-const mcp-query = new MCPClient({ servers: { search: { transport: () => myTransport() } } });
+const mcp = new MCPClient({ servers: { search: { transport: () => myTransport() } } });
 
 function SearchResults({ q }: { q: string }) {
-  const { data } = useQuery(mcpqToolQueryOptions(mcp-query, "search.query", { q }), queryClient);
+  const { data } = useQuery(mcpqToolQueryOptions(mcp, "search.query", { q }), queryClient);
   return <pre>{JSON.stringify(data)}</pre>;
 }
 ```

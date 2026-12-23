@@ -12,8 +12,20 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { createGate, type GateConfig } from "./index.js";
 
+const HELP = `usage: mcp-gate <config.{ts,js}>
+
+Load a config module (it default-exports a GateConfig) and serve the governed
+gate over stdio, so an agent host can spawn it in place of the raw upstream.
+
+options:
+  -h, --help  show this help and exit`;
+
 export async function run(argv: string[] = process.argv.slice(2)): Promise<void> {
-  // mcp-gate takes no flags — reject any so a typo isn't silently ignored.
+  if (argv.includes("--help") || argv.includes("-h")) {
+    console.log(HELP);
+    return;
+  }
+  // mcp-gate takes no other flags — reject any so a typo isn't silently ignored.
   const stray = argv.filter((a) => a.startsWith("--"));
   if (stray.length) {
     throw new Error(`unknown flag${stray.length > 1 ? "s" : ""} ${stray.join(", ")} for mcp-gate (it takes only a config path: mcp-gate <config.{ts,js}>)`);
