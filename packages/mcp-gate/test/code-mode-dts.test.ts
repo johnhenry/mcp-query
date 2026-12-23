@@ -155,9 +155,10 @@ describe("gate_search_api text built from upstream-controlled names", () => {
     expect(scoreEntry(early, "zebrafinch")).toBeGreaterThan(0);
     expect(scoreEntry(late, "zebrafinch")).toBe(0);
     expect(searchCatalog([early, late], { ...o, query: "zebrafinch", detail: "brief" })).toContain("1 match");
-    // A backstop against a blow-up only (this takes about 1.5 s alone and several times that when every package's tests run at once).
+    // A backstop against a blow-up only: this takes about 1.5 s alone and several times that when every package's tests run at
+    // once, which is also why the test has its own timeout instead of vitest's 5 s.
     const t0 = Date.now();
     searchCatalog(Array.from({ length: 100 }, (_, i) => ({ ...entries[0]!, name: `t${i}` })), { ...o, query: "lorem ipsum ".repeat(20), detail: "full" });
-    expect(Date.now() - t0).toBeLessThan(60_000);
-  });
+    expect(Date.now() - t0).toBeLessThan(30_000);
+  }, 60_000);
 });
