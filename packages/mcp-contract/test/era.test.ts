@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach, vi } from "vitest";
+import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import { createServer, type Server } from "node:http";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { connectEra, parseEra, versionNegotiationFor, DEFAULT_ERA, ERA_PROBE_TIMEOUT_MS } from "../src/index.js";
 import { entryToConnectOptions } from "../src/registry.js";
+import { logSpawns } from "./helpers/spawnLog.js";
 
 vi.setConfig({ testTimeout: 60_000 }); // each test spawns real server processes; slow on a loaded CI runner
 
@@ -32,6 +33,11 @@ const alive = (pid: number): boolean => {
 const dirs: string[] = [];
 const servers: Server[] = [];
 const savedEnv = process.env.MCPQ_ERA_PROBE_TIMEOUT_MS;
+// Servers that do answer the probe get plenty of time to boot (the 5 s default can pass first on a busy machine);
+// the tests of a server that never answers set a short limit themselves.
+beforeEach(() => {
+  process.env.MCPQ_ERA_PROBE_TIMEOUT_MS = "30000";
+});
 afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
   for (const s of servers.splice(0)) s.close();
@@ -60,6 +66,7 @@ describe("era helpers", () => {
   });
 
   it("legacy adds no negotiation; auto bounds the probe (env override honoured)", () => {
+    delete process.env.MCPQ_ERA_PROBE_TIMEOUT_MS;
     expect(versionNegotiationFor("legacy")).toEqual({});
     expect(versionNegotiationFor("auto")).toEqual({ versionNegotiation: { mode: "auto", probe: { timeoutMs: ERA_PROBE_TIMEOUT_MS } } });
     process.env.MCPQ_ERA_PROBE_TIMEOUT_MS = "250";
@@ -100,16 +107,21 @@ describe("connectEra over stdio (the probe spawns a sibling process)", () => {
 
   it("a server that never answers the probe is bounded by the probe timeout, then treated as legacy", async () => {
     process.env.MCPQ_ERA_PROBE_TIMEOUT_MS = "400";
-    const { opts, marks } = stdioOpts("silent");
-    const started = Date.now();
-    const { client, close } = await connectEra(opts, "auto");
-    const took = Date.now() - started;
-    expect((await client.listTools()).tools.map((t) => t.name)).toEqual(["echo"]);
-    expect(took).toBeLessThan(8000); // bounded, far below the SDK's 60 s default request timeout
-    const starts = marks().filter((m) => m.what === "start");
-    expect(starts).toHaveLength(2);
-    await close();
-    await until(() => starts.every((s) => !alive(s.pid))); // the timed-out probe process was reaped too
+    const { opts } = stdioOpts("silent");
+    const { spawns, restore } = logSpawns(FIXTURE);
+    try {
+      const { client, close } = await connectEra(opts, "auto");
+      expect((await client.listTools()).tools.map((t) => t.name)).toEqual(["echo"]);
+      expect(spawns).toHaveLength(2); // the probe sibling, then the real connection
+      // From one spawn to the next is the probe timeout plus the reaping, however slowly the servers boot.
+      const waited = spawns[1]!.at - spawns[0]!.at;
+      expect(waited).toBeGreaterThan(300); // the fallback came from the timeout, not from an early error
+      expect(waited).toBeLessThan(8000); // bounded, far below the SDK's 60 s default request timeout
+      await close();
+      await until(() => spawns.every((s) => !alive(s.pid))); // the timed-out probe process was reaped too
+    } finally {
+      restore();
+    }
   });
 
   it("a server that dies on the unrecognised probe is simply legacy", async () => {

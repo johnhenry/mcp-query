@@ -4,13 +4,14 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, it, expect, afterEach, vi } from "vitest";
+import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/client";
 import { MockMCPServer, type MockSpec } from "../../mcp-query/src/testing/mockServer.js";
 import { run } from "../src/cli.js";
 import { captureContract, captureEra, captureFrom, connectClient, diffContract, entryToConnectOptions, formatDiff, type Contract } from "../src/index.js";
 import { runCli } from "./helpers/cliHarness.js";
 import { serveMock } from "./helpers/httpMock.js";
+import { logSpawns } from "./helpers/spawnLog.js";
 
 vi.setConfig({ testTimeout: 60_000 }); // each test spawns real server processes; slow on a loaded CI runner
 
@@ -36,6 +37,11 @@ const alive = (pid: number): boolean => {
 const dirs: string[] = [];
 const closers: Array<() => Promise<void>> = [];
 const savedEnv = process.env.MCPQ_ERA_PROBE_TIMEOUT_MS;
+// Servers that do answer the probe get plenty of time to boot (the 5 s default can pass first on a busy machine);
+// the tests of a server that never answers set a short limit themselves.
+beforeEach(() => {
+  process.env.MCPQ_ERA_PROBE_TIMEOUT_MS = "30000";
+});
 afterEach(async () => {
   for (const c of closers.splice(0)) await c();
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
@@ -116,13 +122,17 @@ describe("library: connectClient / captureFrom default to era auto", () => {
 
   it("a server that never answers the probe cannot hang the capture (bounded timeout, then legacy; every process reaped)", async () => {
     process.env.MCPQ_ERA_PROBE_TIMEOUT_MS = "400";
-    const { opts, marks } = stdio(LEGACY_ONLY, { FIXTURE_MODE: "silent" });
-    const started = Date.now();
-    const c = await captureFrom(opts);
-    expect(Date.now() - started).toBeLessThan(8000); // far below the SDK's 60 s default request timeout
-    expect(c.protocol?.era).toBe("legacy");
-    const starts = marks().filter((m) => m.what === "start");
-    await until(() => starts.every((s) => !alive(s.pid)));
+    const { opts } = stdio(LEGACY_ONLY, { FIXTURE_MODE: "silent" });
+    const { spawns, restore } = logSpawns(LEGACY_ONLY);
+    try {
+      const c = await captureFrom(opts);
+      expect(c.protocol?.era).toBe("legacy");
+      expect(spawns).toHaveLength(2);
+      expect(spawns[1]!.at - spawns[0]!.at).toBeLessThan(8000); // far below the SDK's 60 s default request timeout
+      await until(() => spawns.every((s) => !alive(s.pid)));
+    } finally {
+      restore();
+    }
   });
 
   it("over HTTP: a dual-era server is captured modern by default and legacy on request", async () => {
@@ -152,16 +162,19 @@ describe("mcp-contract CLI --era", () => {
 
   it("a server that never answers the probe does not hang snapshot (bounded, legacy, every process reaped)", async () => {
     process.env.MCPQ_ERA_PROBE_TIMEOUT_MS = "400";
-    const { opts, marks } = stdio(LEGACY_ONLY, { FIXTURE_MODE: "silent" });
+    const { opts } = stdio(LEGACY_ONLY, { FIXTURE_MODE: "silent" });
     const cfg = join(tmp(), "servers.json");
     writeFileSync(cfg, JSON.stringify({ mcpServers: { quiet: { command: opts.command, args: [opts.args], env: opts.env } } }));
-    const started = Date.now();
-    const { contract } = await snapshotFile(["--server", "quiet", "--config", cfg]);
-    expect(Date.now() - started).toBeLessThan(8000);
-    expect(contract.protocol?.era).toBe("legacy");
-    const starts = marks().filter((m) => m.what === "start");
-    expect(starts).toHaveLength(2);
-    await until(() => starts.every((s) => !alive(s.pid)));
+    const { spawns, restore } = logSpawns(LEGACY_ONLY);
+    try {
+      const { contract } = await snapshotFile(["--server", "quiet", "--config", cfg]);
+      expect(contract.protocol?.era).toBe("legacy");
+      expect(spawns).toHaveLength(2);
+      expect(spawns[1]!.at - spawns[0]!.at).toBeLessThan(8000);
+      await until(() => spawns.every((s) => !alive(s.pid)));
+    } finally {
+      restore();
+    }
   });
 
   it("--help documents the flag", async () => {

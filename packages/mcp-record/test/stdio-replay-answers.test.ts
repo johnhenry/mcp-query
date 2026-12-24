@@ -17,6 +17,9 @@ import { recordTransport } from "../src/record.js";
 import { replayOverStdio } from "../src/replayStdio.js";
 import { recordSession, run } from "../src/cli.js";
 import { replayTransport } from "../src/replay.js";
+import { logSpawns } from "../../mcp-contract/test/helpers/spawnLog.js";
+
+vi.setConfig({ testTimeout: 60_000 }); // some tests spawn real server processes; slow on a loaded CI runner
 
 const text = (r: unknown) => (r as { content: { text: string }[] }).content[0]!.text;
 const FIXTURE = fileURLToPath(new URL("../../mcp-contract/test/helpers/legacyStdioServer.mjs", import.meta.url));
@@ -266,12 +269,15 @@ describe("mcp-record record --era auto (the default)", () => {
     const saved = process.env.MCPQ_ERA_PROBE_TIMEOUT_MS;
     process.env.MCPQ_ERA_PROBE_TIMEOUT_MS = "300";
     vi.spyOn(console, "error").mockImplementation(() => {});
+    const { spawns, restore } = logSpawns(FIXTURE);
     try {
-      const started = Date.now();
       const cassette = await recordSession({ command: process.execPath, args: FIXTURE, env: { FIXTURE_MODE: "silent" } }, []);
       expect(cassette.recordedFrom?.name).toBe("legacy-fixture");
-      expect(Date.now() - started).toBeLessThan(10_000);
+      expect(spawns).toHaveLength(2);
+      // From one spawn to the next is the probe timeout plus the reaping, however slowly the servers boot.
+      expect(spawns[1]!.at - spawns[0]!.at).toBeLessThan(10_000);
     } finally {
+      restore();
       if (saved === undefined) delete process.env.MCPQ_ERA_PROBE_TIMEOUT_MS;
       else process.env.MCPQ_ERA_PROBE_TIMEOUT_MS = saved;
     }
