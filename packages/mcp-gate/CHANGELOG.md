@@ -1,5 +1,42 @@
 # @johnhenry/mcp-gate
 
+## 0.12.0
+
+### Minor Changes
+
+- 15e5c02: **Breaking (code mode only):** `policy` and `rateLimit` now apply to `gate_execute` and `gate_search_api` themselves, before a run or a search starts, and one caller can no longer take every run slot. Gates without `codeMode` are unchanged.
+
+  - `policy` gets a request with `kind: "call"`, `server: "gate"` and `target: "gate_execute"` or `"gate_search_api"`. A function policy that denies calls it does not know, or destructive ones (`gate_execute` is marked destructive), now refuses them; to keep the old behaviour return `"allow"` when `req.server === "gate"`. `deny` and `approve` globs that match `gate.gate_execute` / `gate.gate_search_api` (`*` included) apply. An `allow` list that names neither tool keeps allowing both, and `denyDestructive` still judges only the calls a program makes.
+  - `rateLimit` applies with the same concurrency and key (`gate` and the tenant, or your `keyFn`), in buckets separate from the upstreams'. Runs are counted per key and caller, and one over the limit is refused with `busy`, not queued; searches have buckets of their own, so a run never holds one up. A `keyFn` now also sees these two operations.
+  - New `codeMode.limits.maxRunsPerPrincipal`: most runs one caller may have at once, counted by `_meta.principal`, else the partition. Default half of `maxConcurrentRuns`, rounded up (2 with the default 4); more are refused with `busy`. Set it to the value of `maxConcurrentRuns` for the old behaviour. Callers with neither a principal nor a partition are limited only by `maxConcurrentRuns` (and `rateLimit`, if set).
+  - Runs refused with `busy`, and refused runs and searches, are now in the audit trail.
+
+- b0e4db4: The gate can publish an AI Catalog: `createGateCatalogHandler(config)` serves `/.well-known/ai-catalog.json` with one entry pointing at the gate's own Server Card, so `mcp-query add --from-domain <gate host>` finds it. `gateAiCatalog(config)` returns the document. Nothing is served unless you mount the handler. The catalog format is pre-1.0 and may change: the document says `specVersion: "0.9"`, which `{ specVersion }` overrides.
+
+### Patch Changes
+
+- fe4b07e: Experimental files extension: when the gate refuses an upload request whose hosts are all allowlisted, the message now points at `experimental.files.upload` for the current draft's shape (which the gate's own client can perform) and no longer for the removed `upload_required` shape. The files rules (upload refusal, download hosts) now also apply to the result of a finished task, as they do to a direct result.
+- e2ac4dc: Experimental files extension: the gate's upload rule also applies to the current draft's upload request (an `input_required` result with upload targets under `_meta["io.modelcontextprotocol/files"].uploads`), not only to the older `upload_required` result type. It is refused the same way, and the audit entry records the hosts.
+- 31eeeef: `mcp-gate --help` (or `-h`) prints usage and exits 0 instead of reporting an unknown flag.
+- 909e7f8: `redact` now also rewrites the message and `data` of an error an upstream call fails with (a JSON-RPC error, not only an `isError` result). The error keeps its class and code. A direct caller, a code-mode program and the audit entry's `error` all get the redacted text.
+
+  Code mode: the sandbox process checks the size of a call's arguments (1 MB) and cuts over-long unknown server or tool names before anything is sent to the gateway, so the gateway no longer receives and parses them first.
+
+  Code mode: `codeMode.limits.cpuMs` is now also enforced by the gateway. It kills the sandbox process with `limit_cpu` once a run has computed for `cpuMs` plus 500 ms, which stops programs whose time goes into long native operations; before, only the wall clock stopped those.
+
+- c4c2dbb: Gateway and gate: a request for input (`input_required`) inside the result of a finished task now follows `interactions` like one that answers a call directly. `"deny"` and the default `"answer"` refuse it with -32003 and audit the refusal; `"forward"` lets elicitation through only, and the gate's `urlElicitation` host rules apply to it. `forward` to a 2025-era upstream refuses it when the gateway resolved the task itself.
+
+  The mode now also covers a resource that is not in the gateway's list (hidden by policy, or routed by `schemeMap`), and `tasks/*` and passed-through extension requests that are answered with a request for input: outside `"answer"` those are refused and the gateway client's own handlers are not used. A read of such a resource now carries the caller's `_meta` (principal, partition) and the consumer's declared capabilities to policy, audit and the upstream, like any other read. New: `MCPClient.resourceServer(uri)` and the `forward` option `allowInputRequired`.
+
+  The same goes for the requests the gateway makes itself: `skills/list`, `skills/get`, a skill file's `resources/read`, the `events/list` behind a passed-through events request, and an upstream call made by a gateway-local tool. New: the `refuseInput` option of `listSkills`, `getSkill`, `readSkillFile`, `readSkillDirectory` and `listEvents`.
+
+- Updated dependencies [3852200]
+- Updated dependencies [333eedb]
+- Updated dependencies [fe4b07e]
+- Updated dependencies [070c709]
+- Updated dependencies [c4c2dbb]
+  - @johnhenry/mcp-query@0.10.0
+
 ## 0.11.0
 
 ### Minor Changes

@@ -1,5 +1,11 @@
 # @johnhenry/mcp-query-tanstack
 
+## 2.1.1
+
+### Patch Changes
+
+- 070c709: README fixes: the usage examples now type-check (no `mcp-query` variable name; transports imported from `@johnhenry/mcp-query/transports` rather than the v1 MCP SDK).
+
 ## 2.1.0
 
 ### Minor Changes

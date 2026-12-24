@@ -1,5 +1,24 @@
 # @johnhenry/mcp-query
 
+## 0.10.0
+
+### Minor Changes
+
+- 333eedb: Push delivery for the Events extension: `client.events(server, name, input, { mode: "stream" })` (and `useEvents` with `mode: "stream"`) consumes `events/stream` through the MCP SDK's own `EventsClientExtension`. Opt-in: pass `eventsSdk: () => import("@modelcontextprotocol/client/ext/events")` in the client config (SDK >= 2.6.0). Without it nothing changes on the wire, `mode: "stream"` still throws, and polling keeps its own driver on every SDK version. Cursor resume, dedupe, gaps, terminal errors and the interceptor chain work as they do for polling. `MockMCPServer`'s events fixture serves `events/stream` for types that list `push`. New exports: `EVENTS_STREAM_MIN_SDK` and the types `EventsSdk`, `EventsSdkLoader`, `SdkEventsExtension`, `SdkEventSubscription`.
+- fe4b07e: **Breaking (experimental files extension only):** the client follows the current draft of `io.modelcontextprotocol/files` (2026-12-18). An upload request is an `input_required` result with the targets under `_meta["io.modelcontextprotocol/files"].uploads`; `resultType: "upload_required"`, which the draft removed on 2026-12-14, is no longer recognised. The out-of-band upload now completes on every supported SDK version (2.0.0 and newer); with the old shape it could not complete on any. There is no switch back to the old shape: a server that still sends it gets the SDK's "Unsupported result type" error, so pin the previous version or send the file inline. Nothing changes unless `experimental.files` is set, and `upload` is still off by default.
+
+  New exports `isUploadRequest` and the type `UploadRequestShape`. `isUploadRequiredResult` and `UploadRequiredShape` stay for one release as deprecated aliases and now describe the current shape. An upload request also fails the call, before any byte is sent, when it carries `inputRequests`, when `upload` is not enabled, or when the file was given as metadata only; `queryTool` and `callToolTask` refuse one, also as the result of a finished task. `MockMCPServer` issues the current shape; its `repeatUploadRequired` option is now `repeatUploadRequest` (the old name still works).
+
+### Patch Changes
+
+- 3852200: Depend on `@johnhenry/agent-query-core` with a caret range (`^0.3.0`) instead of the exact pin `0.1.0-rc.4`. With the exact pin npm installed a private second copy next to packages built on a newer core, and TypeScript rejected an `InteractionBroker` shared between them. Sharing with `a2a-query` or `acp-query` also needs their releases to use a compatible core.
+- 070c709: README fixes: the usage examples now type-check (no `mcp-query` variable name; transports imported from `@johnhenry/mcp-query/transports` rather than the v1 MCP SDK).
+- c4c2dbb: Gateway and gate: a request for input (`input_required`) inside the result of a finished task now follows `interactions` like one that answers a call directly. `"deny"` and the default `"answer"` refuse it with -32003 and audit the refusal; `"forward"` lets elicitation through only, and the gate's `urlElicitation` host rules apply to it. `forward` to a 2025-era upstream refuses it when the gateway resolved the task itself.
+
+  The mode now also covers a resource that is not in the gateway's list (hidden by policy, or routed by `schemeMap`), and `tasks/*` and passed-through extension requests that are answered with a request for input: outside `"answer"` those are refused and the gateway client's own handlers are not used. A read of such a resource now carries the caller's `_meta` (principal, partition) and the consumer's declared capabilities to policy, audit and the upstream, like any other read. New: `MCPClient.resourceServer(uri)` and the `forward` option `allowInputRequired`.
+
+  The same goes for the requests the gateway makes itself: `skills/list`, `skills/get`, a skill file's `resources/read`, the `events/list` behind a passed-through events request, and an upstream call made by a gateway-local tool. New: the `refuseInput` option of `listSkills`, `getSkill`, `readSkillFile`, `readSkillDirectory` and `listEvents`.
+
 ## 0.9.0
 
 ### Minor Changes
