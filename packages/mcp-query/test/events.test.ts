@@ -1,5 +1,5 @@
 // Events extension (io.modelcontextprotocol/events, SEP-3415) against MockMCPServer's events
-// fixture on the modern (2026-07-28) wire. Poll delivery only. Runs on every supported SDK:
+// fixture on the modern (2026-07-28) wire. Poll delivery; push is in events-stream.test.ts. Runs on every supported SDK:
 // the extension methods are outside the SDK's spec registry, so SDK 2.0.0 carries them.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -171,10 +171,10 @@ describe("why it refuses", () => {
     await expect(client.listEvents("s")).rejects.toThrow(/2026-07-28/);
   });
 
-  it("mode 'stream' is not implemented: rejects synchronously with an MCPError that says so", async () => {
+  it("mode 'stream' without eventsSdk rejects synchronously with an MCPError that says how to turn it on", async () => {
     const { client } = setup();
     await client.connect();
-    expect(() => client.events("s", "incident.created", {}, { mode: "stream" })).toThrow(/events\/stream/);
+    expect(() => client.events("s", "incident.created", {}, { mode: "stream" })).toThrow(/events\/stream.*eventsSdk/);
     expect(() => client.events("nope", "x")).toThrow(/unknown server/);
     expect(() => client.events("s", "x", {}, { mode: "bogus" as never })).toThrow(/unknown events mode/);
   });

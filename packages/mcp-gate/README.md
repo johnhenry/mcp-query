@@ -666,6 +666,15 @@ under `_meta["me.johnhenry/mcp-gate"].upstreams`. Supported versions default to 
 prefer a live `server/discover` when the two disagree. The response carries `Access-Control-Allow-Origin: *` (the
 SEP allows it for public metadata) so browser clients can read it.
 
+To make the gate findable from its domain alone (`mcp-query add --from-domain gate.example.com`), also mount
+`createGateCatalogHandler(config)`. It serves an [AI Catalog](https://github.com/Agent-Card/ai-catalog) at
+`/.well-known/ai-catalog.json` with one entry that points at the gate's card, so serve both:
+`catalog(req) ?? card(req) ?? mcpHandler(req)`. It uses the same `card` config and says nothing about upstreams.
+**The catalog format is pre-1.0 and may change**: the document follows the v0.9.0 release candidate and says
+`specVersion: "0.9"`; pass `createGateCatalogHandler(config, { specVersion: "1.0" })` for a consumer that insists on
+another string, or `identifier` to replace the default `urn:air:example.com:gate:mcp`. If the domain already
+publishes a catalog, add the entry from `gateAiCatalog(config).entries` to that one instead.
+
 ### Browser usage
 
 `createGate`/`resolveUpstream` spawn processes and serve a gateway `Server`, so they are
@@ -804,7 +813,7 @@ createGate({
 ```
 
 Going upstream, the gate's client sends the right `Mcp-Method` / `Mcp-Name` on every request and `Mcp-Param-*` for tools
-whose schema uses `x-mcp-header` (and for `events/*` it passes through, from the event type's `inputSchema`). `Mcp-Name` on `events/*` is only sent by SDK 2.0.0 (newer SDKs reserve the header and do not table events), so the gate tolerates its absence there but refuses a wrong one.
+whose schema uses `x-mcp-header` (and for `events/*` it passes through, from the event type's `inputSchema`). `Mcp-Name` on `events/*` is sent by SDK 2.6.0 and newer but not by 2.3 to 2.5 (they reserve the header and do not table events), so the gate tolerates its absence there but refuses a wrong one.
 
 **Per-request `_meta`.** The consumer's `io.modelcontextprotocol/clientInfo`, `.../logLevel` and the trace keys
 `traceparent`, `tracestate`, `baggage` (SEP-414) go to a 2026-07-28 upstream with `tools/call`, `prompts/get`,

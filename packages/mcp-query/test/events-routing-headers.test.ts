@@ -10,6 +10,13 @@ import { createGatewayHandler } from "../src/server/gateway.js";
 import { httpUpstream } from "./support/httpUpstream.js";
 
 const V = "2026-07-28";
+// Mcp-Name on events/* (SEP-3415): the SDK's transport owns the header (`mcp-name` is reserved in per-request
+// headers). From 2.6.0 its name table lists events/poll, and 2.0.0 copied any params.name; the releases in
+// between leave it out. 2.6.0 is told apart by the events subpath it introduced.
+const EVENTS_SUBPATH = "@modelcontextprotocol/client/ext/events";
+const namesEvents = await import(/* @vite-ignore */ EVENTS_SUBPATH).then(() => true, () => false);
+const expectEventName = (headers: Record<string, string>, name: string) =>
+  namesEvents ? expect(headers["mcp-name"]).toBe(name) : expect([undefined, name]).toContain(headers["mcp-name"]);
 const EVENTS = "io.modelcontextprotocol/events";
 const REGION_SCHEMA = { type: "object", properties: { region: { type: "string", "x-mcp-header": "Region" } } };
 const closers: Array<() => Promise<unknown> | void> = [];
@@ -37,7 +44,7 @@ async function connect(spec: Parameters<typeof httpUpstream>[0]) {
 const fast = { pollFloorMs: 0, retry: { baseMs: 10, maxMs: 40 } };
 
 describe("raw request() on a 2026-07-28 HTTP connection", () => {
-  it("sets Mcp-Method for methods outside the SDK registry (events/*), and Mcp-Name only where the extension defines it", async () => {
+  it("sets Mcp-Method for methods outside the SDK registry (events/*), and Mcp-Name where the extension defines it", async () => {
     const { up, client } = await connect({ events: [{ name: "incident.created" }] });
     await client.listEvents("s");
     const sub = client.events("s", "incident.created", {}, fast);
@@ -48,10 +55,7 @@ describe("raw request() on a 2026-07-28 HTTP connection", () => {
     expect(list).not.toHaveProperty("mcp-name"); // events/list has no params.name (SEP-3415)
     const poll = up.calls("events/poll")[0]!.headers;
     expect(poll).toMatchObject({ "mcp-method": "events/poll", "mcp-protocol-version": V });
-    // Mcp-Name for events/* (SEP-3415) is set by SDK 2.0.0's transport (it copies any params.name) but NOT by
-    // >= 2.3, whose name table lacks events/*, and `mcp-name` is reserved in per-request headers: through the
-    // public API mcp-query cannot add it there. Whatever is sent must be right.
-    expect([undefined, "incident.created"]).toContain(poll["mcp-name"]);
+    expectEventName(poll, "incident.created");
     expect(up.calls("events/poll")[0]!.status).toBe(200);
   });
 
@@ -79,7 +83,7 @@ describe("events client: Mcp-Param-* from the event type's x-mcp-header annotati
     await until(() => up.calls("events/poll").length > 0, "a poll");
     const h = up.calls("events/poll")[0]!.headers;
     expect(h).toMatchObject({ "mcp-method": "events/poll", "mcp-param-region": "us-west1" });
-    expect([undefined, "incident.created"]).toContain(h["mcp-name"]); // see above
+    expectEventName(h, "incident.created");
   });
 
   it("encodes a value that is not plain ASCII, and omits the header when the argument is absent", async () => {
@@ -140,7 +144,7 @@ describe("gateway pass-through of events/*: Mcp-Param-* both ways", () => {
     const r = await poll(h, { region: "eu-1" }, { "mcp-param-region": "eu-1" });
     expect(r.body.result.cursor).toBe("c1");
     expect(up.calls("events/poll")[0]!.headers).toMatchObject({ "mcp-method": "events/poll", "mcp-param-region": "eu-1" });
-    expect([undefined, "e"]).toContain(up.calls("events/poll")[0]!.headers["mcp-name"]);
+    expectEventName(up.calls("events/poll")[0]!.headers, "e");
   });
 
   it("answers HeaderMismatch when the consumer's Mcp-Param header disagrees with its arguments", async () => {

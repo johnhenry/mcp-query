@@ -1,6 +1,6 @@
 // The `io.modelcontextprotocol/events` extension (SEP-3415, stage Beta, protocol
-// 2026-07-28+) — mcp-query-defined wire schemas. The official TypeScript SDK ships
-// no Events runtime, so mcp-query drives these schemas over the SDK client's raw
+// 2026-07-28+) — mcp-query-defined wire schemas. The official TypeScript SDK has an
+// Events runtime only from 2.6.0, so mcp-query drives these schemas over the SDK client's raw
 // `request(…, schema)`, the way tasksExt.ts does for tasks (see eventsProbe.ts for
 // the era-gate check).
 //
@@ -12,8 +12,8 @@
 // break a client. No `schema.ts` is published for this extension; the .mdx is normative.
 //
 // Implemented: `events/list`, `events/poll`, `notifications/events/list_changed`.
-// Not implemented (wire shape is in the spec, the runtime is not here): `events/stream`
-// (push) and `events/subscribe` / `events/unsubscribe` (webhook). See docs/api.md.
+// `events/stream` (push) runs on the SDK's own runtime instead (eventsSdk.ts, SDK >= 2.6.0).
+// Not implemented (wire shape is in the spec, the runtime is not here): `events/subscribe` / `events/unsubscribe` (webhook). See docs/api.md.
 
 import * as z from "zod";
 

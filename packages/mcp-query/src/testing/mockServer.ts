@@ -52,7 +52,7 @@ export type { MockSkill, MockSkillTamper, MockSkillsCacheHint } from "./mockSkil
 export { MockEventSource } from "./mockEvents.js";
 export { MockUploadSink } from "./mockFiles.js";
 export type { MockFilesSpec, MockReceivedFile, SinkRequest } from "./mockFiles.js";
-export type { MockEventType, MockEventsSpec, MockPollRecord } from "./mockEvents.js";
+export type { MockEventType, MockEventsSpec, MockPollRecord, MockStreamRecord } from "./mockEvents.js";
 
 /** Context a tool handler can use to call back into the client (sampling/elicitation/roots). */
 export interface MockToolContext {
@@ -132,8 +132,8 @@ export interface MockSpec {
   /** `ttlMs` / `cacheScope` stamped on skills/list + skills/get results (default 0 / "private"). */
   skillsCache?: MockSkillsCacheHint;
   /**
-   * Events extension (io.modelcontextprotocol/events): serves events/list and events/poll from a
-   * controllable source (`server.events`: emit / truncate / fail). Advertises the extension; modern era only.
+   * Events extension (io.modelcontextprotocol/events): serves events/list, events/poll and (for push types) events/stream from a
+   * controllable source (`server.events`: emit / truncate / fail / endStreams / terminate). Advertises the extension; modern era only.
    */
   events?: MockEventsSpec;
   /**
@@ -738,6 +738,11 @@ export class MockMCPServer {
       const metaCaps = (ctx.mcpReq._meta as Record<string, unknown> | undefined)?.["io.modelcontextprotocol/clientCapabilities"];
       return ((envCaps ?? metaCaps) as { extensions?: Record<string, unknown> } | undefined)?.extensions;
     };
+    const rpcError = (e: unknown): unknown => {
+      if ((e as { notFound?: boolean }).notFound) return new ProtocolError(-32023, (e as Error).message, { kind: "event" });
+      const rpc = e as { code?: number; message?: string; data?: unknown };
+      return typeof rpc?.code === "number" ? new ProtocolError(rpc.code, rpc.message ?? "events error", rpc.data) : e;
+    };
     server.setRequestHandler("events/list", { params: z.looseObject({ cursor: z.string().optional() }) }, (params) => {
       return { resultType: "complete", ...source.list(params.cursor) } as never;
     });
@@ -756,11 +761,32 @@ export class MockMCPServer {
         try {
           return source.poll(params, clientExt(ctx)) as never;
         } catch (e) {
-          if ((e as { notFound?: boolean }).notFound) throw new ProtocolError(-32023, (e as Error).message, { kind: "event" });
-          const rpc = e as { code?: number; message?: string; data?: unknown };
-          if (typeof rpc?.code === "number") throw new ProtocolError(rpc.code, rpc.message ?? "events error", rpc.data);
-          throw e;
+          throw rpcError(e);
         }
+      },
+    );
+    server.setRequestHandler(
+      "events/stream",
+      {
+        params: z.looseObject({
+          name: z.string(),
+          arguments: z.record(z.string(), z.unknown()).optional(),
+          cursor: z.string().nullable().optional(),
+          maxAgeMs: z.number().optional(),
+        }),
+      },
+      async (params, ctx) => {
+        // Every frame names the stream it belongs to by the request's id, as on subscriptions/listen.
+        const send = (method: string, body: Record<string, unknown>) =>
+          void ctx.mcpReq
+            .notify({ method, params: { ...body, _meta: { "io.modelcontextprotocol/subscriptionId": ctx.mcpReq.id } } } as never)
+            .catch(() => {});
+        try {
+          await source.stream(params, send, ctx.mcpReq.signal, clientExt(ctx));
+        } catch (e) {
+          throw rpcError(e);
+        }
+        return { resultType: "complete" } as never;
       },
     );
   }

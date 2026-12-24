@@ -128,15 +128,84 @@ export function gateCardUrl(endpointUrl: string): string {
 export function createGateCardHandler(config: Pick<GateConfig, "upstreams" | "card">, overrides: Partial<GateCardConfig> = {}): (req: Request) => Response | undefined {
   const card = gateServerCard(config, overrides);
   const cardPath = new URL(gateCardUrl(card.remotes[0]!.url)).pathname;
-  const body = JSON.stringify(card);
+  return staticJsonHandler(cardPath, CARD_MEDIA_TYPE, JSON.stringify(card));
+}
+
+/** Serve one public JSON document at one path (GET/HEAD/OPTIONS, open CORS, cacheable); `undefined` for any other path. */
+function staticJsonHandler(path: string, mediaType: string, body: string): (req: Request) => Response | undefined {
   const cors = { "access-control-allow-origin": "*", "access-control-allow-methods": "GET, HEAD, OPTIONS", "access-control-allow-headers": "accept, if-none-match" };
   return (req) => {
-    if (new URL(req.url).pathname.replace(/\/+$/, "") !== cardPath) return undefined;
+    if (new URL(req.url).pathname.replace(/\/+$/, "") !== path) return undefined;
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
     if (req.method !== "GET" && req.method !== "HEAD") return new Response("Method Not Allowed", { status: 405, headers: { ...cors, allow: "GET, HEAD, OPTIONS" } });
     return new Response(req.method === "HEAD" ? null : body, {
       status: 200,
-      headers: { ...cors, "content-type": CARD_MEDIA_TYPE, "cache-control": "public, max-age=300", "x-content-type-options": "nosniff" },
+      headers: { ...cors, "content-type": mediaType, "cache-control": "public, max-age=300", "x-content-type-options": "nosniff" },
     });
   };
+}
+
+// ── AI Catalog (`/.well-known/ai-catalog.json`) ──────────────────────────────
+//
+// Format: Agent-Card/ai-catalog `specification/ai-catalog.md` at tag v0.9.0, a release candidate
+// for 1.0 that may still change. Its producers identify themselves with `specVersion: "0.9"`, so
+// that is the default; `specVersion` overrides the string without changing the document.
+
+const CATALOG_PATH = "/.well-known/ai-catalog.json";
+const CATALOG_MEDIA_TYPE = "application/ai-catalog+json";
+const CATALOG_SPEC_VERSION = "0.9";
+
+/** Options for the gate's AI Catalog. Like the card, everything here is published. */
+export interface GateCatalogOptions extends Partial<GateCardConfig> {
+  /** The catalog's `specVersion` ("Major.Minor"). Default "0.9", the pre-1.0 format the document follows. */
+  specVersion?: string;
+  /**
+   * The entry's `identifier`. Default: the catalog spec's `urn:air:{publisher domain}:{name}:mcp`, from
+   * the card's reverse-DNS name (`com.example/gate` gives `urn:air:example.com:gate:mcp`).
+   */
+  identifier?: string;
+}
+
+/** The catalog document: one entry, pointing at the gate's own Server Card. */
+export interface GateAiCatalog {
+  specVersion: string;
+  entries: Array<{ identifier: string; type: string; url: string }>;
+}
+
+/**
+ * Build an AI Catalog that lists the gate's own Server Card and nothing else (never the upstreams).
+ * The entry carries no name, description or version: the spec leaves those to the card it points at.
+ */
+export function gateAiCatalog(config: Pick<GateConfig, "upstreams" | "card">, options: GateCatalogOptions = {}): GateAiCatalog {
+  const { specVersion = CATALOG_SPEC_VERSION, identifier, ...overrides } = options;
+  if (!/^\d+\.\d+$/.test(specVersion)) throw new Error(`invalid gate catalog: "specVersion" must be "Major.Minor", e.g. "0.9" (got ${JSON.stringify(specVersion)})`);
+  if (identifier !== undefined && identifier.length === 0) throw new Error(`invalid gate catalog: "identifier" must not be empty`);
+  const card = gateServerCard(config, overrides);
+  const [namespace, name] = card.name.split("/") as [string, string];
+  return {
+    specVersion,
+    entries: [
+      {
+        identifier: identifier ?? `urn:air:${namespace.split(".").reverse().join(".")}:${name}:mcp`,
+        type: CARD_MEDIA_TYPE,
+        url: gateCardUrl(card.remotes[0]!.url),
+      },
+    ],
+  };
+}
+
+/**
+ * A web-standard request handler for the catalog. Returns a `Response` for
+ * `/.well-known/ai-catalog.json` and `undefined` for everything else, so it composes with the card
+ * handler (the catalog only points at the card, so serve both):
+ *
+ *     const card = createGateCardHandler(config);
+ *     const catalog = createGateCatalogHandler(config);
+ *     const respond = (req: Request) => catalog(req) ?? card(req) ?? mcpHandler(req);
+ *
+ * Methods, CORS and caching are the card handler's. A domain has one catalog: if yours already
+ * publishes one, add the entry from {@link gateAiCatalog} to it instead of mounting this.
+ */
+export function createGateCatalogHandler(config: Pick<GateConfig, "upstreams" | "card">, options: GateCatalogOptions = {}): (req: Request) => Response | undefined {
+  return staticJsonHandler(CATALOG_PATH, CATALOG_MEDIA_TYPE, JSON.stringify(gateAiCatalog(config, options)));
 }
