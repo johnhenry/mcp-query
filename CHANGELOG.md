@@ -25,7 +25,6 @@ Monorepo-level changelog — package-level detail lives with each package.
 
 ### Changed
 
-- **Breaking, experimental files extension only.** `@johnhenry/mcp-query`: an upload request is recognised in the current draft's shape (`input_required` with targets under `_meta`), not as `upload_required`, and the out-of-band upload now completes on SDK 2.0.0 and newer. `isUploadRequiredResult` stays for one release as a deprecated alias of `isUploadRequest`. [Issue #84](https://github.com/johnhenry/mcp-query/issues/84)
 - `@johnhenry/mcp-query@0.2.1`: every method taking a server name (`ping`, `setLogLevel`, `complete`, ...) now throws the same `MCPError` as `list*` (`unknown server "x"; configured: a, b`) instead of a bare `Error('Unknown server "x"')`. React capability hooks' `[]` for a not-yet-added server is now documented with its rationale (mcp-query README).
 - Release tags are now per package: `query-v<version>` for mcp-query (new), `gate-v*`, `mcp-query-tanstack-v*`. `release.yml` triggers on `query-v*` and, for one more release, the deprecated bare `v*`. mcp-query 0.2.0 is tagged `query-v0.2.0`. See CONTRIBUTING.md.
 - `@johnhenry/mcp-query-tanstack@0.0.2`: republish carrying the widened `@johnhenry/mcp-query` peer range (`>=0.0.0 <0.3.0`).
@@ -36,6 +35,7 @@ A real version/date wasn't invented for this section — packages in this
 monorepo version independently and a root-level version number would be
 fictional; see each package's own CHANGELOG (where one exists) for its actual
 released version history.
+- **Breaking, experimental files extension only.** `@johnhenry/mcp-query`: an upload request is recognised in the current draft's shape (`input_required` with targets under `_meta`), not as `upload_required`, and the out-of-band upload now completes on SDK 2.0.0 and newer. `isUploadRequiredResult` stays for one release as a deprecated alias of `isUploadRequest`. [Issue #84](https://github.com/johnhenry/mcp-query/issues/84)
 
 ### Added
 
