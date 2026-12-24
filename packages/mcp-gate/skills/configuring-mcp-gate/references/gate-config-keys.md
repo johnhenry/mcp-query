@@ -12,7 +12,7 @@ Valid top-level keys, as reported by the validator:
 | `policy` | `{ allow?, deny?, approve?, denyDestructive?, skills? }` or a function |
 | `approval` | `{ broker?, handler?, timeoutMs?, onTimeout?, discovery? }`; decides `approve` verdicts and fails closed |
 | `redact` | `{ pattern, replacement?, flags? }[]` |
-| `rateLimit` | `{ concurrency?, keyFn? }`; calls over the cap queue, they are not rejected |
+| `rateLimit` | `{ concurrency?, keyFn? }`; calls over the cap queue, they are not rejected (except code-mode runs: `gate_execute` over the cap answers `busy`) |
 | `circuitBreaker` | `{ threshold?, cooldownMs? }`; an open circuit refuses calls with `circuit open for "<upstream>::"` |
 | `namespace` | prefix tool and prompt names with the upstream (default true) |
 | `builtinSkills` | serve the gate's own skills as an upstream named `mcp-gate` (opt-in, default false) |

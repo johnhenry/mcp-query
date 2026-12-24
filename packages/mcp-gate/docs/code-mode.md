@@ -139,7 +139,7 @@ A program's call is `ctx.callTool(server, tool, args, { run })` in the gateway: 
 | Approval when the run ends | Wall-clock timeout or cancellation withdraws the run's pending approvals; a late "approve" runs nothing | "when the run ends, its pending approval is withdrawn" |
 | Hidden discovery | `gate_search_api` and the program's API are built from the list `tools/list` would show: name-denied and `approval.discovery: "hidden"` tools are in neither | "a tool the gateway hides from discovery is not searchable", "approval.discovery: hidden keeps the tool out of the program's API" |
 | Redaction | Tool results (content, structured content, the text of an `isError` result) are redacted by the chain before the program sees them; the final result, the logs and error messages are redacted again with the gate's own rules. The message and `data` of an error an upstream raises as a protocol error are redacted by the chain too, for a direct caller, a program and the audit entry | "redaction" (7 tests) |
-| Rate limit | A program's parallel calls queue behind `rateLimit.concurrency`. `gate_execute` and `gate_search_api` themselves are not rate limited | "the rate limiter bounds a program's parallel calls" |
+| Rate limit | A program's parallel calls queue behind `rateLimit.concurrency`. `gate_execute` and `gate_search_api` themselves are limited too, in buckets of their own (see below) | "the rate limiter bounds a program's parallel calls" |
 | Circuit breaker | After the threshold, calls throw `circuit_open` without touching the upstream | "the circuit breaker opens..." |
 | Parallel calls | At most 8 of a run's calls are in the gate at once (the rest wait), so a parallel flood on an approval-gated tool asks a person 8 questions at a time, not 200 | "at most 8 of one run's calls..." |
 | Audit | Every inner call has its own entry (`run: { kind, id, seq }`, principal), plus one entry for the run (`server: "gate"`, `target: "gate_execute"`, `seq: 0`) and one per search. A program's attempt to call something it was never offered (a typo, a name-denied or hidden tool) is audited too, as `denied` with the run id (it counts toward `maxCalls`) | "audit" (3 tests) |
@@ -148,6 +148,23 @@ A program's call is `ctx.callTool(server, tool, args, { run })` in the gateway: 
 
 Not done, on purpose: an upstream that answers `input_required` (MRTR) or returns a task handle cannot be completed from inside a program, so the
 call throws `error`; `interactions: "forward"` is a consumer round-trip and has no counterpart in a program.
+
+## Policy and rate limit for the two tools themselves
+
+Tests: `test/code-mode-policy.test.ts`.
+
+| Rule | `gate.gate_execute`, `gate.gate_search_api` |
+| --- | --- |
+| Function policy | asked once per run or search, with the arguments and caller; `gate_execute` is `destructive: true`, `gate_search_api` `readOnly: true` |
+| `deny`, `approve` globs | apply; a refusal is error -32003 (`denied: call gate.gate_execute`), audited `denied`, and nothing starts |
+| `allow` list | names neither tool: both stay allowed. Names either: it decides for both |
+| `denyDestructive` | does not apply (it judges each call the program makes) |
+| `rateLimit`, runs | at most `concurrency` runs at once per key (`gate` and the tenant, or `keyFn`) **and caller** (`_meta.principal`, else the partition; callers with neither share one bucket). A run over it is refused with `busy` and audited, not queued. So the runs of a whole tenant are bounded by `maxConcurrentRuns`, not by `concurrency` |
+| `rateLimit`, searches | same `concurrency` and key, in buckets that runs do not use, so a run never holds up a search |
+
+The calls a program makes use the upstreams' buckets, shared with every other call of that tenant: there they wait their turn, whoever made them.
+The order is policy, approval, then all run limits in one step (`maxConcurrentRuns`, `maxRunsPerPrincipal`, `rateLimit`): a run takes every slot it
+needs or none, and gives them back when it ends, however it ends.
 
 ## Limits (defaults, all configurable under `codeMode.limits`)
 
@@ -161,7 +178,8 @@ call throws `error`; `interactions: "forward"` is a consumer round-trip and has 
 | `maxResultBytes` | 16000 | 1000000 | returned result; longer is cut and flagged `truncated` |
 | `maxLogBytes` | 8000 | 200000 | `console.log` capture |
 | `maxCallResultBytes` | 1000000 | 10000000 | one tool result handed to the program; bigger throws `too_large` |
-| `maxConcurrentRuns` | 4 | 64 | beyond it a run is refused with `busy`, not queued; one count for the whole gate, not per caller |
+| `maxConcurrentRuns` | 4 | 64 | beyond it a run is refused with `busy`, not queued; one count for the whole gate |
+| `maxRunsPerPrincipal` | half of `maxConcurrentRuns`, rounded up (2) | 64 | runs of one caller (`_meta.principal`, else the partition) at once; beyond it `busy`. A caller with neither is limited only by `maxConcurrentRuns`. A lower `rateLimit.concurrency` applies as well. With `maxConcurrentRuns: 1` there is one slot, so whoever runs has it |
 | `maxSearchChars` | 8000 | 100000 | one `gate_search_api` answer |
 | `maxSearchResults` | 8 | 25 | declarations per search (the caller may ask for fewer or more, up to 25) |
 
@@ -187,12 +205,13 @@ What it does **not** protect against:
   wall time while the program is computing, as the child reports it; a busy machine makes a run reach the budget sooner. So the worst case is one
   CPU core per run for `cpuMs` plus the grace, `maxConcurrentRuns` at a time (about 5.5 s x 4 by default), and the wall clock still bounds the
   waits. The memory limit counts the engine's own heap, not the child process's baseline (the child is 125 to 185 MB of RSS).
-- **`gate_execute` and `gate_search_api` themselves are not judged by `policy` or `rateLimit`.** Each tool call made from inside a program is; the
-  two tools are served by the gateway and do not pass the interceptor chain. A caller whose policy denies every upstream tool can still start a
-  program (it can call nothing, but it runs and uses CPU until a limit stops it) and can still search (it is shown only what `tools/list` shows it).
-  The runs and searches are audited with the principal. If only some callers should have code mode, do not expose a code-mode gate to the others.
-- **`maxConcurrentRuns` is one count for the whole gate.** There is no per-caller share: one caller can occupy every slot, and until its runs end
-  (at most the wall clock) every other caller's `gate_execute` is refused with `busy`.
+- **An `allow` list does not switch code mode off.** `policy` and `rateLimit` judge `gate_execute` and `gate_search_api` themselves before a run or
+  a search starts (`kind: "call"`, `server: "gate"`), but an `allow` list that names neither tool still allows both, and `denyDestructive` skips
+  them. A caller that may call nothing can then still start a program, which uses CPU until a limit stops it. To limit who has code mode, deny
+  `gate.gate_execute`, name the two tools in `allow`, or use a function policy that looks at the principal.
+- **Callers that say nothing about themselves share the slots.** `maxRunsPerPrincipal` counts by `_meta.principal`, else by partition. Without either,
+  one caller can occupy every one of the `maxConcurrentRuns` slots, and until its runs end (at most the wall clock) others are refused with `busy`.
+  The principal is only as trustworthy as whoever sets it: use `inboundAuth` so it comes from a verified token.
 - **Redaction patterns do not see through transformations.** Tool results are redacted before the program sees them, but a program that rebuilds a
   secret from its own literals or encodes a value it was shown is outside what a pattern can catch. Redaction is applied again to what leaves, not
   made stronger.

@@ -25,9 +25,17 @@ export interface CodeModeLimits {
   maxCallResultBytes?: number;
   /**
    * Most runs executing at once on this gate; more are refused (code `busy`), not queued. Default 4, ceiling 64.
-   * One count for all callers: a single caller can occupy every slot. Worst-case CPU is about `timeoutMs` x this.
+   * One count for all callers; `maxRunsPerPrincipal` limits one caller's share. Worst-case CPU is about `timeoutMs` x this.
    */
   maxConcurrentRuns?: number;
+  /**
+   * Most runs one caller may have executing at once; more are refused (code `busy`), not queued. The caller is
+   * `_meta.principal`, else the tenant partition (`partitionFrom`); a caller with neither is limited only by
+   * `maxConcurrentRuns`. Default half of `maxConcurrentRuns`, rounded up (2 with its default of 4), ceiling 64.
+   * Set it to the value of `maxConcurrentRuns` for no per-caller limit.
+   * With `rateLimit` set, `rateLimit.concurrency` also caps one caller's runs (see `GateConfig.codeMode`).
+   */
+  maxRunsPerPrincipal?: number;
   /** Largest `gate_search_api` answer, in characters. Default 8000, ceiling 100000. */
   maxSearchChars?: number;
   /** Default number of tools one `gate_search_api` answer declares. Default 8; the caller may ask for up to 25. */
@@ -61,6 +69,7 @@ export const CODE_MODE_DEFAULTS: ResolvedLimits = {
   maxLogBytes: 8_000,
   maxCallResultBytes: 1_000_000,
   maxConcurrentRuns: 4,
+  maxRunsPerPrincipal: 2, // follows maxConcurrentRuns unless configured: see resolveCodeMode
   maxSearchChars: 8_000,
   maxSearchResults: 8,
 };
@@ -76,6 +85,7 @@ export const CODE_MODE_BOUNDS: Record<keyof ResolvedLimits, readonly [number, nu
   maxLogBytes: [0, 200_000],
   maxCallResultBytes: [1_000, 10_000_000],
   maxConcurrentRuns: [1, 64],
+  maxRunsPerPrincipal: [1, 64],
   maxSearchChars: [500, 100_000],
   maxSearchResults: [1, 25],
 };
@@ -99,5 +109,6 @@ export function resolveCodeMode(setting: CodeModeSetting | undefined): ResolvedC
       limits[k] = Math.min(hi, Math.max(lo, Math.floor(v)));
     }
   }
+  if (cfg.limits?.maxRunsPerPrincipal === undefined) limits.maxRunsPerPrincipal = Math.ceil(limits.maxConcurrentRuns / 2);
   return { mode: cfg.mode ?? "both", limits };
 }

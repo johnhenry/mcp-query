@@ -554,12 +554,24 @@ mode names follow `containerization-platform-web`'s (`tools` = `codeMode: false`
 or handler, and cannot answer; when the run ends its pending approvals are withdrawn), `redact` (tool results going in, and the result, logs and errors going out),
 `rateLimit`, `circuitBreaker`, hidden discovery (hidden tools are in neither search nor the API) and `audit` (each inner call has its own entry with
 `run: { kind: "code-mode", id, seq }`, plus one for the run). A function policy sees `req.context.run`, so it can treat programs differently.
-The chain judges the calls a program makes, not the two tools: `gate_execute` and `gate_search_api` themselves are not subject to `policy` or `rateLimit`.
+
+**The two tools are judged too.** Before a run or a search starts, `policy` gets a request with `kind: "call"`, `server: "gate"` and `target: "gate_execute"` or
+`"gate_search_api"`. A function policy decides as for any call (`gate_execute` is marked `destructive`). `deny` and `approve` globs match `gate.gate_execute` /
+`gate.gate_search_api`. An `allow` list that names neither tool still allows both, so one written for your upstreams keeps working; one that names either decides
+for both. `denyDestructive` does not apply to them, only to the calls a program makes. They stay in `tools/list` when denied. `rateLimit` applies with the same key
+(`gate` and the tenant, or your `keyFn`) in buckets of their own. Runs are counted per key and caller, so two principals of one tenant do not hold each other's
+slots, and a run over `concurrency` is refused with `busy`, not queued. Searches are counted apart from runs, so a run never holds one up. An upstream you name `gate` shares the `gate.` prefix, so a glob like `gate.*` covers both.
+
+```ts
+policy: { deny: ["gate.gate_execute"] },              // search only
+policy: { approve: ["gate.gate_execute"] },           // a person approves each program
+policy: (req) => (req.target === "gate_execute" && req.context?.meta?.principal !== "ops" ? "deny" : "allow"),
+```
 
 **Sandbox.** The program runs in QuickJS compiled to WebAssembly (no host bindings: no `process`, `require`, `import`, `fetch`, timers, files), inside a
 child process started with `node --permission` (no network, files, child processes or workers; an empty environment), which the gate kills at the wall-clock
 limit. Limits (all under `codeMode.limits`): 30 s wall clock, 5 s of the program's own compute, 64 MiB memory, 200 tool calls, 16,000 bytes of result,
-20,000 bytes of source, 4 concurrent runs (one count for the whole gate, not per caller); a run that exceeds one is stopped and reported with a code
+20,000 bytes of source, 4 concurrent runs, 2 per caller (`maxRunsPerPrincipal`: by `_meta.principal`, else the partition; callers with neither share the 4; a lower `rateLimit.concurrency` applies too); a run that exceeds one is stopped and reported with a code
 (`timeout`, `limit_cpu`, `limit_memory`, `limit_calls`, ...) and the gate keeps serving. The compute limit is kept twice: by the engine, which stops
 tight loops, and by the gate, which kills the sandbox process when a run has computed for `cpuMs` plus half a second (this is what stops a program
 made of long native operations). The worst case is one core per run for `cpuMs`, `maxConcurrentRuns` at a time.
@@ -571,8 +583,8 @@ not bundle the gate, since the sandbox's child script must be a file on disk.
 
 **What it does not protect against.** A model can still misuse the tools policy allows (code mode makes a misuse faster, not newly possible: use `approve`,
 `denyDestructive`, `rateLimit`, a low `maxCalls`). An approval your MCP client asks for `gate_execute` covers a whole program, unlike `policy.approve`, which is per
-inner call. Sandbox escapes are bugs: please report them. `policy` and `rateLimit` do not apply to `gate_execute` and `gate_search_api` themselves, and `maxConcurrentRuns` is global, so one
-caller can occupy every slot while the others get `busy`. Redaction patterns
+inner call. Sandbox escapes are bugs: please report them. `maxConcurrentRuns` is global: callers that send no principal and no partition
+are not told apart, so one of them can occupy every slot while the others get `busy`. Redaction patterns
 do not see through encodings a program applies itself. Tool results are data and are returned flagged `untrusted`; they can
 still try to steer the model. Details, the sandbox comparison (QuickJS vs `node:vm` vs a permission-restricted process), the measurements (156 tools: 78,663 bytes of
 tool list against 1,865 bytes for the two tools, and 41,320 bytes through the model for six chained calls against 971 for one program) and the test map:

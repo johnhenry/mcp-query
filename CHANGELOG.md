@@ -25,6 +25,7 @@ Monorepo-level changelog — package-level detail lives with each package.
 
 ### Changed
 
+- **Breaking, code mode only.** `@johnhenry/mcp-gate`: `policy` and `rateLimit` apply to `gate_execute` and `gate_search_api` themselves (an `allow` list that names neither keeps allowing both), and the new `codeMode.limits.maxRunsPerPrincipal` caps one caller's concurrent runs at half of `maxConcurrentRuns`. [Issue #138](https://github.com/johnhenry/mcp-query/issues/138)
 - `@johnhenry/mcp-query@0.2.1`: every method taking a server name (`ping`, `setLogLevel`, `complete`, ...) now throws the same `MCPError` as `list*` (`unknown server "x"; configured: a, b`) instead of a bare `Error('Unknown server "x"')`. React capability hooks' `[]` for a not-yet-added server is now documented with its rationale (mcp-query README).
 - Release tags are now per package: `query-v<version>` for mcp-query (new), `gate-v*`, `mcp-query-tanstack-v*`. `release.yml` triggers on `query-v*` and, for one more release, the deprecated bare `v*`. mcp-query 0.2.0 is tagged `query-v0.2.0`. See CONTRIBUTING.md.
 - `@johnhenry/mcp-query-tanstack@0.0.2`: republish carrying the widened `@johnhenry/mcp-query` peer range (`>=0.0.0 <0.3.0`).

@@ -483,11 +483,11 @@ describe("code mode is not a bypass: every call goes through the chain", () => {
     });
   });
 
-  it("the caller's principal reaches the policy for every inner call", async () => {
+  it("the caller's principal reaches the policy for the run itself and for every inner call", async () => {
     const seen: unknown[] = [];
-    const r = await rig({ up: [echo] }, { policy: (req) => (req.kind === "call" ? (seen.push((req.context?.meta as { principal?: string } | undefined)?.principal), "allow") : "allow") });
+    const r = await rig({ up: [echo] }, { policy: (req) => (req.kind === "call" ? (seen.push([req.target, (req.context?.meta as { principal?: string } | undefined)?.principal]), "allow") : "allow") });
     await r.run("return await gate.up.echo({})", {}, { principal: "bob" });
-    expect(seen).toEqual(["bob"]);
+    expect(seen).toEqual([["gate_execute", "bob"], ["echo", "bob"]]);
   });
 
   it("a function policy can tell a program's call from a direct one (context.run) and refuse only the program's", async () => {
