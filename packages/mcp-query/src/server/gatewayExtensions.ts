@@ -334,12 +334,19 @@ export interface ExtensionHost {
   audit?: (entry: CallAuditEntry) => void;
   /** Throws when the result of a finished task is a request for input that the gateway's `interactions` mode refuses. */
   judgeTaskResult?: (server: string, tool: string, result: unknown, meta: Record<string, unknown> | undefined) => void;
+  /** True when the gateway client's own handlers may answer this upstream's requests for input (`interactions: "answer"`). */
+  ownAnswers?: (server: string) => boolean;
+  /** Throws when `result` is a request for input that must not be answered or relayed for this upstream. */
+  refuseRound?: (server: string, method: string, result: unknown) => void;
 }
 
 type HandlerCtx = { mcpReq: { envelope?: Record<string, unknown>; _meta?: Record<string, unknown>; inputResponses?: unknown } };
 
 const taskParams = z.looseObject({ taskId: z.string(), _meta: z.record(z.string(), z.unknown()).optional() });
 const looseParams = z.looseObject({ _meta: z.record(z.string(), z.unknown()).optional() });
+
+/** Forward options that keep the gateway client's own handlers out of an upstream's request for input unless its mode is "answer". */
+const manualRounds = (h: Pick<ExtensionHost, "ownAnswers">, server: string) => (h.ownAnswers?.(server) ?? true ? {} : { allowInputRequired: true });
 
 /** Register the extension request handlers a gateway serves (tasks, skills, allowlisted pass-through). */
 export function installExtensionHandlers(h: ExtensionHost): void {
@@ -349,6 +356,7 @@ export function installExtensionHandlers(h: ExtensionHost): void {
     const env = consumerEnvelopeMeta(ctx);
     return Object.keys(env).length ? { ...(base ?? {}), ...env } : base;
   };
+  const manual = (s: string) => manualRounds(h, s);
   const who = (meta: Record<string, unknown> | undefined) => ({ partition: h.partitionOf(meta), principal: meta?.principal });
   const contextOf = (meta: Record<string, unknown> | undefined, declared: Declared, conn: ServerConnection | undefined, routing?: RoutingInfo): CallContext => {
     const partition = h.partitionOf(meta);
@@ -407,8 +415,10 @@ export function installExtensionHandlers(h: ExtensionHost): void {
       args: { taskId: ref.taskId },
       context: contextOf(meta, declared, conn, routingFromBody(method, params)),
       ...(interaction ? { interaction } : {}),
+      ...manual(ref.server),
     });
-    if (method === "tasks/get") h.judgeTaskResult?.(ref.server, ref.tool, (res as { result?: unknown } | undefined)?.result, meta);
+    h.refuseRound?.(ref.server, method, res);
+    h.judgeTaskResult?.(ref.server, ref.tool, (res as { result?: unknown } | undefined)?.result, meta);
     // The consumer only ever sees the namespaced id.
     return (method === "tasks/get" ? { ...res, taskId: params.taskId } : res) as never;
   };
@@ -468,12 +478,15 @@ export function installExtensionHandlers(h: ExtensionHost): void {
           const bad = checkRoutingHeaders({ headers, body: { method, params: wire }, inputSchema, modern: Boolean((c as unknown as HandlerCtx).mcpReq.envelope) });
           if (bad) throw new ProtocolError(HEADER_MISMATCH, `Bad Request: the request headers and body disagree: ${bad}`);
         }
-        return (await client.forward(target, method, wire, {
+        const answer = await client.forward(target, method, wire, {
           kind: "extension",
           target: method,
           ...(inputSchema !== undefined ? { inputSchema } : {}),
           context: contextOf(meta, declared, client.connection(target), routingFromBody(method, wire, inputSchema)),
-        })) as never;
+          ...manual(target),
+        });
+        h.refuseRound?.(target, method, answer);
+        return answer as never;
       }) as never);
     }
   }
@@ -495,7 +508,7 @@ function taskFields(res: Record<string, unknown>): Record<string, unknown> {
  * undefined when `res` is not a task handle.
  */
 export async function finishToolCall(
-  h: Pick<ExtensionHost, "client" | "ids" | "ext">,
+  h: Pick<ExtensionHost, "client" | "ids" | "ext" | "ownAnswers" | "refuseRound">,
   res: unknown,
   call: { server: string; tool: string; meta: Record<string, unknown> | undefined; partition: string | undefined; declared: Declared; consumerTasks: boolean; context: CallContext },
 ): Promise<unknown | undefined> {
@@ -509,11 +522,12 @@ export async function finishToolCall(
 }
 
 /** Poll an upstream task to the end on behalf of a consumer that cannot hold a handle. */
-async function resolveTask(h: Pick<ExtensionHost, "client" | "ext">, call: { server: string; tool: string; context: CallContext }, taskId: string): Promise<unknown> {
+async function resolveTask(h: Pick<ExtensionHost, "client" | "ext" | "ownAnswers" | "refuseRound">, call: { server: string; tool: string; context: CallContext }, taskId: string): Promise<unknown> {
   const deadline = Date.now() + (h.ext?.taskResolveMs ?? 60_000);
-  const step = (method: "tasks/get" | "tasks/cancel") => h.client.forward(call.server, method, { taskId }, { kind: "task", target: call.tool, args: { taskId }, context: call.context });
+  const step = (method: "tasks/get" | "tasks/cancel") => h.client.forward(call.server, method, { taskId }, { kind: "task", target: call.tool, args: { taskId }, context: call.context, ...manualRounds(h, call.server) });
   for (;;) {
     const t = (await step("tasks/get")) as { status?: string; result?: unknown; error?: { message?: string }; pollIntervalMs?: number };
+    h.refuseRound?.(call.server, "tasks/get", t);
     if (t.status === "completed") return t.result ?? { content: [] };
     if (t.status === "failed") throw new ProtocolError(INTERNAL_ERROR, t.error?.message ?? `task ${taskId} failed`);
     if (t.status === "cancelled") throw new ProtocolError(INTERNAL_ERROR, `task ${taskId} was cancelled`);

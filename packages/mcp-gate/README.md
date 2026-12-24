@@ -310,6 +310,9 @@ What forwarding does and does not do:
   only and `urlElicitation`-checked under `"forward"`. A 2025-era upstream's is refused under `"forward"` too
   when the gate waited for the task itself, because the call it could be relayed into is over. A task that
   *waits* for input is the consumer's to answer with `tasks/update` and is not gated by `interactions`.
+- **Unlisted resources and other requests.** A read of a resource that policy hides from the list follows the
+  mode of its upstream too. A `tasks/*` or passed-through extension request that is itself answered with a request
+  for input is refused (`-32003`) under `"deny"` and `"forward"`: only the three methods above can carry a round.
 - **2025-era upstreams are relayed too** ([below](#relaying-a-2025-era-upstreams-elicitation)).
 - **Never cached.** An interim `input_required` result is not a tool result and is never
   written to the cache, even for a `readOnlyHint` tool.

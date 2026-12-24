@@ -381,8 +381,17 @@ function buildGatewayServer(client: MCPClient, opts: GatewayOptions = {}, ids: T
     });
     throw new AuthorizationError(why);
   };
+  // The same rule for a `tasks/*` or passed-through extension request that is itself answered with a request for
+  // input. Only tools/call, prompts/get and resources/read can carry a round to a consumer, so outside "answer"
+  // (the gateway client's own handlers) it is refused.
+  const ownAnswers = (s: string): boolean => interactionModeFor(opts.interactions, s) === "answer";
+  const refuseRound = (s: string, method: string, result: unknown): void => {
+    if (!ownAnswers(s) && isInputRequiredResult(result)) throw new AuthorizationError(`denied: ${s} answered ${method} with a request for input, which this gateway does not relay`);
+  };
   installExtensionHandlers({
     judgeTaskResult,
+    ownAnswers,
+    refuseRound,
     client,
     server,
     ext: opts.extensions,
@@ -575,8 +584,10 @@ function buildGatewayServer(client: MCPClient, opts: GatewayOptions = {}, ids: T
     if (!Object.keys(env).length) return req;
     return { ...req, params: { ...req.params, _meta: { ...((req.params._meta as Record<string, unknown> | undefined) ?? {}), ...env } } };
   };
+  // The server the read will really go to, so its `interactions` mode and the caller's `_meta` apply to it: a
+  // resource a policy hides from the list, or one only a `schemeMap` routes, is still readable.
   const findResourceServer = (uri: string): string | undefined =>
-    servers().find((s) => client.listResources(s).some((r) => r.uri === uri));
+    client.resourceServer?.(uri) ?? servers().find((s) => client.listResources(s).some((r) => r.uri === uri));
 
   // One upstream tool call made on behalf of a gateway-local tool: the same steps as a direct `tools/call`
   // (name resolution, `_meta` hand-over, routing facts from the call itself, the interceptor chain), except
@@ -653,7 +664,7 @@ function buildGatewayServer(client: MCPClient, opts: GatewayOptions = {}, ids: T
     // An upstream task handle: namespaced and handed on to a consumer that declared the tasks
     // extension; resolved here (old behaviour: the final result) for one that did not.
     const partition = partitionOf(callerMeta);
-    const task = await finishToolCall({ client, ids, ext: opts.extensions }, res, {
+    const task = await finishToolCall({ client, ids, ext: opts.extensions, ownAnswers, refuseRound }, res, {
       server: s, tool, meta: callerMeta, partition, declared, consumerTasks: Object.hasOwn(declared, TASKS_EXT),
       context: { ...(partition !== undefined ? { partition } : {}), ...(meta ? { meta } : {}), routing: route },
     });
