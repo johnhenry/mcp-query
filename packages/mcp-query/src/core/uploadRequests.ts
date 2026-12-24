@@ -53,6 +53,13 @@ export function carryUploadRequests(inner: Transport): Transport {
   });
 }
 
+/** A task snapshot without its result when that result is an upload request, which is never cached or shown. */
+export function withoutUploadRequest<T extends object>(task: T): T {
+  if (!uploadRequestOf((task as { result?: unknown }).result)) return task;
+  const { result: _refused, ...rest } = task as { result?: unknown };
+  return rest as T;
+}
+
 /** The upload request a tool call came back with, as the server sent it; undefined for any other result. */
 export function uploadRequestOf(result: unknown): UploadRequestShape | undefined {
   if (isUploadRequest(result)) return result;

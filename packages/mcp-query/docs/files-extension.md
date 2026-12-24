@@ -76,7 +76,9 @@ Without `experimental.files` nothing changes: no capability is declared, argumen
 - **Downloads.** `result._meta["io.modelcontextprotocol/files"].downloads`. `client.fetchDownload(server, target)` vets the target,
   runs it through the chain (`method: "files/download"`), GETs with no redirects, aborts once more than `size` bytes arrive, checks the
   final length and the SHA-256 `digest`, and returns the bytes in memory. It never writes to disk.
-- **Caching.** An upload request is never cached, and `queryTool` and `callToolTask` refuse one. A call that carried files is never cached. A cached tool result that
+- **Caching.** An upload request is never cached, and only `callTool` performs one: `queryTool` and `callToolTask` refuse it, the latter
+  whether it is the immediate answer or the result of the finished task (`handle.result()` rejects, `getTask` and `getTaskResult` throw, and the
+  cached snapshot leaves the result out). A call that carried files is never cached. A cached tool result that
   carries download URLs is cached no longer than its earliest `expiresAt` and is kept out of the shared L2 store. Bytes are never cached.
 - **Audit.** `CallAuditEntry.files` on the upload/download step: `phase`, `fileId`, `name`, `mimeType`, `size`, `digest`, `host`, `method`.
   Never content, never the URL (it carries a secret signature).
@@ -102,6 +104,9 @@ Uploads bypass the gate by design: the client sends bytes straight to a URL the 
   unless every upload URL's host matches `experimental.files.allowUploadHosts` (host globs). With the gate's own client performing the
   upload (library mode, `experimental.files.upload: true`, which requires a non-empty `allowUploadHosts`), the host is judged on the
   separate `files/upload` operation before any bytes move, and an allowed upload is audited with file name, size, digest and host.
+  The result of a finished task is judged like a direct one, whether the gate polls the task for a consumer that did not declare tasks or the
+  consumer polls it itself (`tasks/get`); so are its download URLs, below. In library mode the chain sees `callToolTask` start, not the
+  result its handle resolves to; there the client's own refusal applies (`experimental.files` with `upload` or `download`).
   A gateway does not relay an allowed upload round to a consumer (not implemented); it refuses that too, with a message saying so.
 - Download URLs in results follow `allowDownloadHosts`: by default non-allowlisted entries are **stripped** from `_meta` (the rest of the
   result is untouched, the audit entry records the stripped hosts); `downloads: "refuse"` fails the whole call instead. Strip was chosen

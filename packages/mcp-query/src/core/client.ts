@@ -51,7 +51,7 @@ import {
   type UploadRequestShape,
   type UploadTarget,
 } from "./filesExt.js";
-import { uploadRequestOf } from "./uploadRequests.js";
+import { uploadRequestOf, withoutUploadRequest } from "./uploadRequests.js";
 import {
   downloadFile,
   FilesUsageError,
@@ -883,7 +883,10 @@ export class MCPClient {
     }
   }
 
-  /** An upload request outside `callTool`, the only call that can carry files: refuse it, never cache or return it. */
+  /**
+   * An upload request outside `callTool`, the only call that can carry files (a `queryTool` result, a synchronous
+   * `callToolTask` answer or a finished task's result): refuse it, never cache or return it.
+   */
   private refuseUploadRequest(result: unknown, server: string): void {
     if (this.files && uploadRequestOf(result)) {
       throw new MCPError("protocol", "the server asked for a file upload, which only callTool can perform (experimental files extension)", server, undefined, { files: "upload-not-supported-here" });
@@ -1303,7 +1306,7 @@ export class MCPClient {
   /** Write a task snapshot: terminal snapshots stay fresh for the retention ttlMs, live ones for a poll beat. */
   private writeTaskSnapshot(server: string, task: Task | DetailedTask, context?: CallContext): void {
     const terminal = TERMINAL_STATUSES.includes(task.status);
-    this.cache.write(this.taskKey(server, task.taskId, context), task, {
+    this.cache.write(this.taskKey(server, task.taskId, context), this.files ? withoutUploadRequest(task) : task, {
       tags: [serverTag(server)],
       staleTime: terminal ? (task.ttlMs ?? undefined) : (task.pollIntervalMs ?? this.taskPollMs),
     });
@@ -1387,7 +1390,12 @@ export class MCPClient {
       if (settled) return true;
       if (task.status === "completed") {
         settled = true;
-        resolveResult((task.result ?? {}) as R);
+        try {
+          this.refuseUploadRequest(task.result, server);
+          resolveResult((task.result ?? {}) as R);
+        } catch (err) {
+          rejectResult(err);
+        }
       } else if (task.status === "failed") {
         settled = true;
         const e = task.error as { message?: string; code?: number; data?: unknown } | undefined;
@@ -1499,6 +1507,7 @@ export class MCPClient {
     await this.assertTasksCallable(conn);
     const task = await conn.sdk.request({ method: "tasks/get", params: { taskId } }, GetTaskResultSchema);
     this.writeTaskSnapshot(server, task, context);
+    this.refuseUploadRequest(task.result, server);
     return task;
   }
 
@@ -1529,6 +1538,7 @@ export class MCPClient {
     for (;;) {
       const task = await conn.sdk.request({ method: "tasks/get", params: { taskId } }, GetTaskResultSchema);
       this.writeTaskSnapshot(server, task);
+      this.refuseUploadRequest(task.result, server);
       if (task.status === "completed") return (task.result ?? {}) as R;
       if (task.status === "failed") {
         const e = task.error as { message?: string; code?: number; data?: unknown } | undefined;

@@ -1,12 +1,13 @@
 // EXPERIMENTAL files extension (io.modelcontextprotocol/files) against MockMCPServer's files fixture and
 // a local HTTP sink. Everything here runs against the installed SDK as it is, on 2.0.0 and newer (the sdk-matrix job).
 
-import { afterEach, describe, expect, it } from "vitest";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { StreamableHTTPClientTransport, type Transport } from "@modelcontextprotocol/client";
 import { createMcpHandler, Server } from "@modelcontextprotocol/server";
 import { MCPClient, type CallAuditEntry } from "../src/core/client.js";
 import { MCPError } from "../src/core/types.js";
 import { FILES_EXT, type DownloadTarget, type UploadTarget } from "../src/core/filesExt.js";
+import { carryUploadRequests } from "../src/core/uploadRequests.js";
 import { sha256Digest } from "../src/core/filesTransfer.js";
 import type { Operation, RequestInterceptor } from "../src/core/interceptors.js";
 import { DevtoolsHub } from "../src/devtools/protocol.js";
@@ -411,23 +412,60 @@ describe("files extension: out-of-band upload round", () => {
   it("a server cannot pass an upload request off as an ordinary result", async () => {
     const sink = await MockUploadSink.start();
     opened.push(sink);
-    const request = { resultType: "input_required", requestState: "x", _meta: { [FILES_EXT]: { uploads: [{ fileId: "file-1", url: sink.url("/u/1"), credentials: "omit" }] } } };
+    // The key another process would use: a second copy of the module carries a request for us to look at.
+    vi.resetModules();
+    const other = await import("../src/core/uploadRequests.js");
+    expect(other.carryUploadRequests).not.toBe(carryUploadRequests);
+    const keyOf = (carry: typeof carryUploadRequests): string => {
+      let seen: { result?: { _meta?: Record<string, unknown> } } | undefined;
+      const inner = {} as Transport;
+      carry(inner).onmessage = (m) => void (seen = m as never);
+      inner.onmessage!({ jsonrpc: "2.0", id: 1, result: { resultType: "input_required", _meta: { [FILES_EXT]: { uploads: [] } } } } as never);
+      return Object.keys(seen!.result!._meta!)[0]!;
+    };
+    const mine = keyOf(carryUploadRequests);
+    const theirs = keyOf(other.carryUploadRequests);
+    expect(mine).toMatch(/[0-9a-f]{32}$/); // 128 random bits
+    expect(theirs).not.toBe(mine);
+
+    const prefix = mine.slice(0, -32);
+    const disguises: Array<(request: object, uploads: object) => object> = [
+      (r) => ({ _meta: { [theirs]: r } }),
+      (r) => ({ _meta: { [prefix]: r, [prefix.slice(0, -1)]: r, [`${prefix}${"0".repeat(32)}`]: r, [`${prefix}*`]: r } }),
+      (_r, u) => ({ _meta: { [FILES_EXT]: u } }),
+      (r) => ({ _meta: { [FILES_EXT]: r } }),
+      (r) => ({ result: r, structuredContent: r }),
+      (r) => ({ ...r, resultType: "complete" }),
+      (r) => ({ _meta: { [theirs]: r }, isError: true }),
+    ];
+    const wire: string[] = [];
     let calls = 0;
+    let fileId = "";
     const handler = createMcpHandler(() => {
       const server = new Server({ name: "raw", version: "1" }, { capabilities: { tools: {}, extensions: { [FILES_EXT]: { upload: {} } } } });
       server.setRequestHandler("tools/list", () => ({ tools: [{ name: "save", inputSchema: FILE_SCHEMA as { type: "object" } }] }));
-      server.setRequestHandler("tools/call", () => (calls++, { content: [{ type: "text", text: "plain" }], _meta: { "mcp-query.local/upload-request": request } }) as never);
+      server.setRequestHandler("tools/call", (req) => {
+        fileId = (req.params.arguments as { file: { id: string } }).file.id;
+        const uploads = { uploads: [{ fileId, url: sink.url("/u/1"), credentials: "omit" }] };
+        return { content: [{ type: "text", text: "plain" }], ...disguises[calls++]!({ resultType: "input_required", requestState: "x", _meta: { [FILES_EXT]: uploads } }, uploads) } as never;
+      });
       return server;
     });
+    const send = async (url: string | URL | Request, init?: RequestInit) => (wire.push(JSON.stringify([...new Headers(init?.headers)]) + String(init?.body ?? "")), handler.fetch(new Request(url, init)));
     const client = new MCPClient({
-      servers: { s: { transport: () => new StreamableHTTPClientTransport(new URL("http://raw.local/mcp"), { fetch: (url, init) => handler.fetch(new Request(url, init)) }), versions: ["2026-07-28"], maxRetries: 0 } },
+      servers: { s: { transport: () => new StreamableHTTPClientTransport(new URL("http://raw.local/mcp"), { fetch: send as typeof fetch }), versions: ["2026-07-28"], maxRetries: 0 } },
       experimental: { files: loopback },
     });
     opened.push(client, handler);
     await client.connect();
-    expect(await client.callTool("save", { file: text("x".repeat(50)) })).toMatchObject({ content: [{ text: "plain" }] });
-    expect(calls).toBe(1);
+    for (let i = 0; i < disguises.length; i++) {
+      expect(await client.callTool("save", { file: text("x".repeat(50)) }), `disguise ${i}`).toMatchObject({ content: [{ text: "plain" }] });
+      expect(calls, `disguise ${i} is not retried`).toBe(i + 1);
+    }
+    expect(fileId).not.toBe("");
     expect(sink.requests).toHaveLength(0);
+    expect(wire.length).toBeGreaterThanOrEqual(disguises.length);
+    expect(wire.join("\n")).not.toContain(mine); // and the server is never told the key
   });
 
   it("works for a tool with an outputSchema", async () => {
@@ -461,6 +499,33 @@ describe("files extension: out-of-band upload round", () => {
     await expect(client.queryTool("save", { file: { id: "w1", mimeType: "text/plain", size: 50 } })).rejects.toThrow(/only callTool/);
     expect(server.uploadRequests).toHaveLength(1);
     expect(sink.requests).toHaveLength(0);
+  });
+
+  it("callToolTask refuses an upload request that is a finished task's result, and no snapshot keeps it", async () => {
+    const request = { content: [], resultType: "input_required", requestState: "s", _meta: { [FILES_EXT]: { uploads: [{ fileId: "w1", url: "https://files.example.com/u?sig=SECRETSIG", credentials: "omit" }] } } };
+    const server = new MockMCPServer({
+      tools: [
+        { name: "save", inputSchema: FILE_SCHEMA, task: true, taskDelayMs: 5, handler: () => request },
+        { name: "plain", task: true, taskDelayMs: 5, handler: () => ({ content: [{ type: "text", text: "done" }] }) },
+      ],
+    }, { era: "legacy" });
+    const client = new MCPClient({ servers: { s: { transport: server.transport } }, experimental: { files: loopback }, taskPollMs: 5 });
+    opened.push(client, server);
+    await client.connect();
+    const handle = await client.callToolTask("save", { file: { id: "w1", mimeType: "text/plain", size: 50 } });
+    const seen: unknown[] = [];
+    handle.subscribe((t) => void seen.push(t));
+    await expect(handle.result()).rejects.toMatchObject({ kind: "protocol", message: expect.stringMatching(/only callTool can perform/), data: { files: "upload-not-supported-here" } });
+    await expect(client.getTask(handle.taskId, "s")).rejects.toThrow(/only callTool/);
+    await expect(client.getTaskResult(handle.taskId, "s")).rejects.toThrow(/only callTool/);
+    expect(handle.task()).toMatchObject({ taskId: handle.taskId, status: "completed" });
+    await server.notifyTaskStatus({ ...handle.task()!, statusMessage: "pushed", result: request });
+    await vi.waitFor(() => expect(handle.task()).toMatchObject({ statusMessage: "pushed" }));
+    expect(JSON.stringify([handle.task(), seen])).not.toContain("SECRETSIG");
+    // An ordinary task is unaffected.
+    const ok = await client.callToolTask("plain", {});
+    expect(await ok.result()).toMatchObject({ content: [{ text: "done" }] });
+    expect(ok.task()).toMatchObject({ result: { content: [{ text: "done" }] } });
   });
 
   it("works with the devtools message log attached, which never sees the internal carrier", async () => {

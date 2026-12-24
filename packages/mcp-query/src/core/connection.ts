@@ -16,7 +16,7 @@ import { cardProtocolVersions, type CardPreflightOptions } from "../discovery/pr
 import type { MCPCache } from "./cache.js";
 import { clientCapabilities, installHandlers } from "./handlers.js";
 import { instrumentTransport, type TrafficEvent } from "./instrument.js";
-import { carryUploadRequests } from "./uploadRequests.js";
+import { carryUploadRequests, withoutUploadRequest } from "./uploadRequests.js";
 import { listKeyFor } from "./keys.js";
 import { ListenManager } from "./listen.js";
 import type { SessionStore } from "./sessionStore.js";
@@ -555,7 +555,7 @@ export class ServerConnection {
     // Tasks extension (SEP-2663): unsolicited task snapshots. Custom method —
     // registered with an explicit schema; params ARE a DetailedTask.
     this.client.setNotificationHandler("notifications/tasks", { params: TaskNotificationParamsSchema }, (params) => {
-      this.cache.write({ kind: "task", server: this.name, taskId: params.taskId }, params, {
+      this.cache.write({ kind: "task", server: this.name, taskId: params.taskId }, this.deps.carryUploadRequests ? withoutUploadRequest(params) : params, {
         tags: [serverTag(this.name)],
       });
     });
