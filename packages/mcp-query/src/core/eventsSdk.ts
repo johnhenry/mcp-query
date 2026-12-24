@@ -42,14 +42,13 @@ export interface EventsSdk {
 /** A loader for the SDK's events module (see `MCPClientConfig.eventsSdk`). */
 export type EventsSdkLoader = () => Promise<EventsSdk>;
 
-const HINT = `eventsSdk: () => import("@modelcontextprotocol/client/ext/events")`;
-
 /** Push was asked for but `MCPClientConfig.eventsSdk` is not set. */
 export function eventsSdkNotConfigured(server: string): MCPError {
   return new MCPError(
     "protocol",
-    `events mode "stream" (events/stream) runs on the MCP SDK's Events extension, which is opt-in: pass ` +
-      `\`${HINT}\` in the MCPClient config (needs @modelcontextprotocol/client >= ${EVENTS_STREAM_MIN_SDK}), or use mode "poll".`,
+    `events mode "stream" (events/stream) runs on the MCP SDK's Events extension, which is opt-in: set ` +
+      `\`eventsSdk\` in the MCPClient config to a function that imports "@modelcontextprotocol/client/ext/events" ` +
+      `(needs @modelcontextprotocol/client >= ${EVENTS_STREAM_MIN_SDK}), or use mode "poll".`,
     server,
     undefined,
     { requires: `@modelcontextprotocol/client@>=${EVENTS_STREAM_MIN_SDK}` },
