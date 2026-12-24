@@ -329,6 +329,11 @@ export interface ForwardOpts {
    * When it has `x-mcp-header` annotations, the matching `Mcp-Param-{Name}` headers are sent (SEP-2243).
    */
   inputSchema?: unknown;
+  /**
+   * Hand an upstream `input_required` answer back instead of having this client's own handlers answer it.
+   * A gateway sets it for an upstream whose `interactions` mode is not `"answer"`.
+   */
+  allowInputRequired?: boolean;
   signal?: AbortSignal;
 }
 
@@ -720,6 +725,18 @@ export class MCPClient {
     return out;
   }
 
+  /**
+   * The server a `readResource(uri)` without an explicit `server` goes to; undefined when none can be chosen.
+   * Unlike `listResources`, it also knows a resource the interceptor chain hides and a `schemeMap` server.
+   */
+  resourceServer(uri: string): string | undefined {
+    try {
+      return this.router.resolveResource(uri).server;
+    } catch {
+      return undefined;
+    }
+  }
+
   // ── reads (useResource) ────────────────────────────────────────────────
   async readResource(uri: string, opts: ReadResourceOpts = {}): Promise<unknown> {
     await this.wake(this.hint(uri, opts.server));
@@ -1005,7 +1022,7 @@ export class MCPClient {
         return await conn.sdk.request(
           { method, params: { ...params, ...(meta ? { _meta: meta } : {}) } },
           UpdateTaskResultSchema,
-          { signal: opts.signal, ...this.defaultRequestOptions, ...routingOptions(opts.inputSchema, params.arguments) },
+          { signal: opts.signal, ...(opts.allowInputRequired ? { allowInputRequired: true } : {}), ...this.defaultRequestOptions, ...routingOptions(opts.inputSchema, params.arguments) } as never,
         );
       } catch (err) {
         throw this.toError(err, server, "protocol");

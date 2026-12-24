@@ -46,6 +46,25 @@ describe("gate: resources/read forwarding (modern upstream)", () => {
   });
 });
 
+describe("gate: a resource hidden from the list (approval.discovery \"hidden\")", () => {
+  const config = (interactions: GateConfig["interactions"]): Partial<GateConfig> => ({ interactions, policy: { approve: ["up.file:///r"] }, approval: { discovery: "hidden", handler: () => "allow" } });
+  it.each(["modern", "legacy"] as const)("forward: once approved, the consumer is asked (%s upstream) and the caller is audited", async (era) => {
+    const { consumer, asked, audit, stop } = await rig(config("forward"), era);
+    expect((await consumer.listResources()).resources).toEqual([]);
+    const r = (await consumer.readResource({ uri: "file:///r", _meta: { principal: "ann" } } as never)) as { contents: { text: string }[] };
+    expect(r.contents[0]!.text).toBe("read accept");
+    expect(asked).toHaveLength(1);
+    expect(audit.filter((e) => e.kind === "read").map((e) => e.principal)).not.toContain(undefined);
+    await stop();
+  });
+  it("deny: refused, the consumer is not asked", async () => {
+    const { consumer, asked, stop } = await rig(config("deny"), "modern");
+    await expect(consumer.readResource({ uri: "file:///r" })).rejects.toBeTruthy();
+    expect(asked).toHaveLength(0);
+    await stop();
+  });
+});
+
 describe("gate: 2025-era upstream elicitation relayed", () => {
   it("forwards a form elicitation; redacts the request, scrubs the answer, audits both hops", async () => {
     const { consumer, asked, audit, stop } = await rig({ interactions: "forward", redact: [{ pattern: /sk-[A-Z0-9]+/g, replacement: "[KEY]" }, { pattern: /hunter2/g, replacement: "[PW]" }] as never }, "legacy", [form], { token: "hunter2" });

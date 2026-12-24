@@ -29,6 +29,7 @@ import type { MCPCache } from "./cache.js";
 import type { CacheStore } from "./cacheStore.js";
 import type { CallContext } from "./client.js";
 import { cacheScope, cacheTtl, type ServerConnection } from "./connection.js";
+import { refusingInput } from "./interaction.js";
 import type { InteractionBroker } from "./interactions.js";
 import { serializeKey, type CacheKey } from "./keys.js";
 import { serverTag, type Tag } from "./tags.js";
@@ -138,6 +139,11 @@ export interface SkillOpts {
   signal?: AbortSignal;
   /** `partition` namespaces the cache (use `client.scope({ partition })`). */
   context?: CallContext;
+  /**
+   * True for a server whose request for input (`input_required`) must be refused with -32003 instead of answered by
+   * this client's own handlers. A gateway sets it from its `interactions` mode.
+   */
+  refuseInput?: (server: string) => boolean;
 }
 
 export interface ListSkillsOpts extends SkillOpts {
@@ -276,7 +282,7 @@ export class SkillsController {
     const hit = this.fresh<Skill>(key, opts);
     if (hit) return hit;
     return this.dedupe(key, async () => {
-      const sc = await this.skillsClient(conn, opts.context);
+      const sc = await this.skillsClient(conn, opts);
       const res = await sc.get(uri, { signal: opts.signal });
       const skill: Skill = { ...res.skill, server };
       this.write(key, skill, server, res, opts);
@@ -314,7 +320,7 @@ export class SkillsController {
           return fromL2;
         }
       }
-      const sc = await this.skillsClient(conn, opts.context);
+      const sc = await this.skillsClient(conn, opts);
       const { server: _s, ...sdkEntry } = skill;
       let file: Omit<SkillFile, "server">;
       try {
@@ -354,7 +360,7 @@ export class SkillsController {
     const hit = this.fresh<SkillDirectory>(key, opts);
     if (hit) return hit;
     return this.dedupe(key, async () => {
-      const sc = await this.skillsClient(conn, opts.context);
+      const sc = await this.skillsClient(conn, opts);
       if (!sc.readDirectory) throw sdkMissing(new Error("the installed SDK's SkillsClient has no readDirectory()"));
       const res = await sc.readDirectory(uri, { signal: opts.signal });
       const dir: SkillDirectory = { server, uri, resources: res.resources };
@@ -376,7 +382,7 @@ export class SkillsController {
     const hit = this.fresh<Skill[]>(key, opts);
     if (hit) return hit;
     return this.dedupe(key, async () => {
-      const sc = await this.skillsClient(conn, opts.context);
+      const sc = await this.skillsClient(conn, opts);
       const listing = await sc.list(undefined, { signal: opts.signal });
       const skills: Skill[] = listing.skills.map((s) => ({ ...s, server }));
       this.write(key, skills, server, listing, opts);
@@ -397,7 +403,7 @@ export class SkillsController {
     return conn;
   }
 
-  private async skillsClient(conn: ServerConnection, context?: CallContext): Promise<SdkSkillsClient> {
+  private async skillsClient(conn: ServerConnection, { context, refuseInput }: SkillOpts): Promise<SdkSkillsClient> {
     const sdk = await (this.host.loader ?? loadSkillsSdk)().catch((e: unknown) => {
       throw e instanceof MCPError ? e : sdkMissing(e); // a custom loader's raw failure gets the same clear message
     });
@@ -405,7 +411,9 @@ export class SkillsController {
     // The SDK's SkillsClient takes no `_meta`; with caller meta, build a one-shot client over a
     // meta-injecting view of the SDK Client (cheap: the constructor only stores its arguments).
     const meta = this.host.meta?.(conn, context);
-    if (meta && Object.keys(meta).length > 0) return new sdk.SkillsClient(withRequestMeta(raw, meta));
+    const view = meta && Object.keys(meta).length > 0 ? withRequestMeta(raw, meta) : raw;
+    if (refuseInput?.(conn.name)) return new sdk.SkillsClient(refusingInput(view, conn.name));
+    if (view !== raw) return new sdk.SkillsClient(view);
     let sc = this.clients.get(raw);
     if (!sc) {
       sc = new sdk.SkillsClient(raw);

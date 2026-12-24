@@ -362,7 +362,36 @@ function buildGatewayServer(client: MCPClient, opts: GatewayOptions = {}, ids: T
     const extensions = advertisedExtensions(client, opts.extensions, consumer);
     return Object.keys(extensions).length ? ({ ...staticCaps(), extensions } as Caps) : staticCaps();
   };
+  // ── a finished task's result ──
+  // The result of a finished task takes the place of the `tools/call` result, so an `input_required` in it is
+  // held to the same `interactions` mode as a direct one. The client that polled the task does not see it as a
+  // round (it only judges `tools/call` answers), so it is judged here, before the consumer can be asked anything.
+  const judgeTaskResult = (s: string, tool: string, result: unknown, meta: Record<string, unknown> | undefined): void => {
+    if (!isInputRequiredResult(result)) return;
+    const mode = interactionModeFor(opts.interactions, s);
+    const other = Object.entries(result.inputRequests ?? {}).find(([, r]) => r?.method !== "elicitation/create");
+    let why: string | undefined;
+    if (mode === "deny") why = `denied: ${s} asked for input, and this gateway does not relay interactions`;
+    else if (mode === "answer") why = `denied: ${s}.${tool} finished a task with a request for input, which this gateway does not relay`;
+    else if (other) why = `denied: ${s} sent a ${other[1]?.method} request ("${other[0]}"); only elicitation is forwarded`;
+    if (why === undefined) return;
+    opts.audit?.({
+      at: Date.now(), ms: 0, server: s, kind: "task", target: tool, principal: meta?.principal,
+      outcome: "denied", error: why, interaction: describeInteraction(result, undefined),
+    });
+    throw new AuthorizationError(why);
+  };
+  // The same rule for a `tasks/*` or passed-through extension request that is itself answered with a request for
+  // input. Only tools/call, prompts/get and resources/read can carry a round to a consumer, so outside "answer"
+  // (the gateway client's own handlers) it is refused.
+  const ownAnswers = (s: string): boolean => interactionModeFor(opts.interactions, s) === "answer";
+  const refuseRound = (s: string, method: string, result: unknown): void => {
+    if (!ownAnswers(s) && isInputRequiredResult(result)) throw new AuthorizationError(`denied: ${s} answered ${method} with a request for input, which this gateway does not relay`);
+  };
   installExtensionHandlers({
+    judgeTaskResult,
+    ownAnswers,
+    refuseRound,
     client,
     server,
     ext: opts.extensions,
@@ -555,8 +584,10 @@ function buildGatewayServer(client: MCPClient, opts: GatewayOptions = {}, ids: T
     if (!Object.keys(env).length) return req;
     return { ...req, params: { ...req.params, _meta: { ...((req.params._meta as Record<string, unknown> | undefined) ?? {}), ...env } } };
   };
+  // The server the read will really go to, so its `interactions` mode and the caller's `_meta` apply to it: a
+  // resource a policy hides from the list, or one only a `schemeMap` routes, is still readable.
   const findResourceServer = (uri: string): string | undefined =>
-    servers().find((s) => client.listResources(s).some((r) => r.uri === uri));
+    client.resourceServer?.(uri) ?? servers().find((s) => client.listResources(s).some((r) => r.uri === uri));
 
   // One upstream tool call made on behalf of a gateway-local tool: the same steps as a direct `tools/call`
   // (name resolution, `_meta` hand-over, routing facts from the call itself, the interceptor chain), except
@@ -567,7 +598,7 @@ function buildGatewayServer(client: MCPClient, opts: GatewayOptions = {}, ids: T
     const meta = upstreamMeta(callerMeta, client.connection(s), {});
     const route = routing("tools/call", { name: qualifiedName, arguments: args }, def?.inputSchema);
     const res = await viaUpstream(s, () =>
-      client.callTool(`${s}.${tool}`, args, { signal: o?.signal, context: { ...(meta ? { meta } : {}), routing: route, ...(o?.run ? { run: o.run } : {}) } }),
+      client.callTool(`${s}.${tool}`, args, { signal: o?.signal, context: { ...(meta ? { meta } : {}), routing: route, ...(o?.run ? { run: o.run } : {}) }, ...(ownAnswers(s) ? {} : { interaction: {} }) }),
     );
     if (isInputRequiredResult(res) || isTaskShaped(res)) {
       throw new MCPError("protocol", `${qualifiedName} answered with ${isTaskShaped(res) ? "a task" : "a request for input"}, which cannot be completed from here`, s);
@@ -633,11 +664,18 @@ function buildGatewayServer(client: MCPClient, opts: GatewayOptions = {}, ids: T
     // An upstream task handle: namespaced and handed on to a consumer that declared the tasks
     // extension; resolved here (old behaviour: the final result) for one that did not.
     const partition = partitionOf(callerMeta);
-    const task = await finishToolCall({ client, ids, ext: opts.extensions }, res, {
+    const task = await finishToolCall({ client, ids, ext: opts.extensions, ownAnswers, refuseRound }, res, {
       server: s, tool, meta: callerMeta, partition, declared, consumerTasks: Object.hasOwn(declared, TASKS_EXT),
       context: { ...(partition !== undefined ? { partition } : {}), ...(meta ? { meta } : {}), routing: route },
     });
-    if (task !== undefined) return task as never;
+    if (task !== undefined) {
+      if (!isInputRequiredResult(task)) return task as never;
+      judgeTaskResult(s, tool, task, callerMeta);
+      if (m) return m.settle(task) as never;
+      // `forward` to a 2025-era upstream: its rounds are relayed while the call is open, and this call is over,
+      // so there is nothing a consumer's answer could be handed to.
+      throw new MCPError("protocol", `${req.params.name} finished a task with a request for input, which cannot be answered through this gateway`, s);
+    }
     return (m ? m.settle(res) : res) as never;
   });
 
@@ -661,7 +699,7 @@ function buildGatewayServer(client: MCPClient, opts: GatewayOptions = {}, ids: T
     const declared = declaredExtensions(opts.extensions, server, ctx as never, callerMeta);
     // Skill files: the upstream's verified bytes, untouched, from the upstream the (namespaced) URI names.
     if (req.params.uri.startsWith("skill://") && Object.hasOwn(declared, SKILLS_EXT)) {
-      const file = await readSkillFileFor(client, namespace, req.params.uri, skillCallContext(callerMeta, partitionOf(callerMeta)), opts.skillFilter);
+      const file = await readSkillFileFor(client, namespace, req.params.uri, { context: skillCallContext(callerMeta, partitionOf(callerMeta)), refuseInput: (s) => !ownAnswers(s) }, opts.skillFilter);
       if (file) return file as never;
     }
     const s = findResourceServer(req.params.uri);

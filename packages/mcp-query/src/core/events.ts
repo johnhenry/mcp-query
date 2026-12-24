@@ -35,6 +35,7 @@ import { eventsSdkNotConfigured, eventsSdkUnavailable, type SdkEventSubscription
 import type { Operation } from "./interceptors.js";
 import type { CacheKey } from "./keys.js";
 import { serverTag, type Tag } from "./tags.js";
+import { refusingInput } from "./interaction.js";
 import { MCPError } from "./types.js";
 import { HEADER_MISMATCH, paramHeadersFor } from "./routingHeaders.js";
 
@@ -59,6 +60,11 @@ export interface ListEventsOpts {
   signal?: AbortSignal;
   /** `partition` namespaces the cache (use `client.scope({ partition })`). */
   context?: CallContext;
+  /**
+   * True for a server whose request for input (`input_required`) must be refused with -32003 instead of answered by
+   * this client's own handlers. A gateway sets it from its `interactions` mode.
+   */
+  refuseInput?: (server: string) => boolean;
   /** With no `server`: called when one server's listing fails (that server is skipped). */
   onError?: (server: string, error: MCPError) => void;
 }
@@ -221,6 +227,8 @@ export class EventsController {
           ListEventsResultSchema,
           opts.context,
           opts.signal,
+          undefined,
+          opts.refuseInput?.(server),
         );
         events.push(...res.events);
         last = res as Cacheable;
@@ -318,13 +326,14 @@ export class EventsController {
     signal?: AbortSignal,
     /** The event type's `inputSchema`: its `x-mcp-header` annotations become `Mcp-Param-*` request headers (SEP-3415 / SEP-2243). */
     inputSchema?: unknown,
+    refuseInput?: boolean,
   ): Promise<ReturnType<S["parse"]>> {
     const meta = {
       ...(this.host.meta(conn, context) ?? {}),
       // The envelope's capabilities are replaced as a whole, so carry the client's own plus the extension.
       [CLIENT_CAPABILITIES_META_KEY]: conn.clientCapabilitiesWith(EVENTS_EXT),
     };
-    return conn.sdk
+    return (refuseInput ? refusingInput(conn.sdk, conn.name) : conn.sdk)
       .request({ method, params: { ...params, _meta: meta } } as never, schema as never, requestOptions(signal, inputSchema, params.arguments))
       .catch((err: unknown) => {
         throw this.host.toError(err, conn.name);
