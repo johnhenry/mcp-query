@@ -11,7 +11,7 @@ import { resolveUpstream } from "./upstream.js";
 import { validateGateUpstream } from "./validate.js";
 import { BUILTIN_SKILLS_SERVER, builtinSkillsUpstream } from "./skills.js";
 import { resolveCodeMode } from "./code-mode/config.js";
-import { assertCodeModeAvailable, createCodeMode } from "./code-mode/index.js";
+import { assertCodeModeAvailable, createCodeMode, type CodeModeHooks } from "./code-mode/index.js";
 import type { MCPClient } from "@johnhenry/mcp-query";
 
 export type { ApprovalConfig, ApprovalRequest, GateConfig, GatePolicy, GatePolicyRules, AnswerPolicy, AnswerPolicyRules, PolicyOptions, PolicyScope, PolicyRule, PolicyDecision, GateUpstream, StdioUpstreamSpec, HttpUpstreamSpec, SecretRef, UpstreamAuth, ClientCredentialsAuth, EnterpriseAuth } from "./config.js";
@@ -64,6 +64,13 @@ export interface Gate {
   close(): Promise<void>;
 }
 
+/** `rateLimit` as code mode's two tools use it. The default concurrency is the one `rateLimit()` has. */
+function codeModeRateLimit(cfg: NonNullable<GateConfig["rateLimit"]>): CodeModeHooks["rateLimit"] {
+  const keyFn = cfg.keyFn ?? tenantKey;
+  const concurrency = cfg.concurrency ?? 8;
+  return { search: rateLimit({ concurrency, keyFn }).interceptor, runs: { concurrency, keyFn } };
+}
+
 /** Build (and connect) a gate from config. Connect `gate.server` to a transport to serve. */
 export async function createGate(config: GateConfig): Promise<Gate> {
   // Opt-in code mode: fail at startup, with the fix, if the optional sandbox dependency is missing.
@@ -87,8 +94,8 @@ export async function createGate(config: GateConfig): Promise<Gate> {
         approvals: parts.approvals,
         policy: config.policy,
         onApprove: parts.onApprove,
-        // The configured limit and key, in buckets of its own (see CodeModeHooks.rateLimit).
-        rateLimit: config.rateLimit ? rateLimit({ ...config.rateLimit, keyFn: config.rateLimit.keyFn ?? tenantKey }).interceptor : undefined,
+        // The configured limit and key, in buckets of their own (see CodeModeHooks.rateLimit).
+        rateLimit: config.rateLimit ? codeModeRateLimit(config.rateLimit) : undefined,
         partitionFrom,
       })
     : undefined;

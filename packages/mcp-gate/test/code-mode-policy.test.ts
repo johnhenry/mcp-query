@@ -42,8 +42,8 @@ async function rig(config: Partial<GateConfig> = {}) {
     await gate.close();
     await up.close();
   });
-  const call = async (name: string, args: Record<string, unknown>, meta?: Record<string, unknown>) =>
-    ((await consumer.callTool({ name, arguments: args, ...(meta ? { _meta: meta } : {}) })) as { content: Array<{ text: string }> }).content[0]!.text;
+  const call = async (name: string, args: Record<string, unknown>, meta?: Record<string, unknown>, signal?: AbortSignal) =>
+    ((await consumer.callTool({ name, arguments: args, ...(meta ? { _meta: meta } : {}) }, signal ? { signal } : undefined)) as { content: Array<{ text: string }> }).content[0]!.text;
   return {
     gate,
     audit,
@@ -54,11 +54,20 @@ async function rig(config: Partial<GateConfig> = {}) {
     },
     direct: (meta?: Record<string, unknown>) => call("up.t", {}, meta),
     search: (meta?: Record<string, unknown>) => call(SEARCH, {}, meta),
-    run: async (code: string, meta?: Record<string, unknown>) => JSON.parse(await call(EXEC, { code }, meta)) as Payload,
+    run: async (code: string, meta?: Record<string, unknown>, signal?: AbortSignal) => JSON.parse(await call(EXEC, { code }, meta, signal)) as Payload,
     entries: (target: string) => audit.filter((e) => e.server === "gate" && e.target === target),
   };
 }
 const failure = (p: Promise<unknown>) => p.then(() => undefined, (e: { message: string; code?: number }) => ({ message: e.message, code: e.code }));
+
+/** Start `n` runs that wait on the upstream; resolves once they all do. */
+const hold = async (r: Awaited<ReturnType<typeof rig>>, n: number, meta?: Record<string, unknown>) => {
+  const target = r.waiting.length + n;
+  const runs = Array.from({ length: n }, () => r.run("return await gate.up.wait({})", meta));
+  for (const run of runs) run.catch(() => {}); // a test may end while they are still held
+  await until(() => expect(r.waiting).toHaveLength(target));
+  return runs;
+};
 
 describe("policy for the two tools themselves", () => {
   it("a policy that denies everything denies a run and a search, like a direct call, and nothing starts", async () => {
@@ -153,17 +162,66 @@ describe("policy for the two tools themselves", () => {
 });
 
 describe("rateLimit for the two tools themselves", () => {
-  it("applies per tenant: a tenant's second run waits for its first, another tenant's does not", async () => {
-    const r = await rig({ rateLimit: { concurrency: 1 } });
-    const first = r.run("return await gate.up.wait({})", { partition: "a" });
-    await until(() => expect(r.waiting).toHaveLength(1));
-    let secondDone = false;
-    const second = r.run("return 2", { partition: "a" }).then((p) => ((secondDone = true), p));
-    expect((await r.run("return 3", { partition: "b" })).result).toBe(3);
-    expect(secondDone).toBe(false);
+  /** Fails instead of hanging when the gate queues the call. */
+  const soon = <T,>(p: Promise<T>): Promise<T> => Promise.race([p, new Promise<T>((_, no) => setTimeout(() => no(new Error("still waiting")), 10_000).unref())]);
+
+  it("callers of one tenant do not hold each other's slots: one at its limit leaves runs and searches to the other", async () => {
+    const r = await rig({ rateLimit: { concurrency: 2 } });
+    const alice = { partition: "acme", principal: "alice" };
+    const bob = { partition: "acme", principal: "bob" };
+    const held = await hold(r, 2, alice);
+    expect((await soon(r.run("return 1", alice))).error?.code).toBe("busy");
+    expect((await soon(r.run("return 2", bob))).result).toBe(2);
+    expect(await soon(r.search(bob))).toContain("up");
+    expect(await soon(r.search(alice))).toContain("up");
     r.release();
-    expect((await first).result).toBe("done");
-    expect((await second).result).toBe(2);
+    for (const p of await Promise.all(held)) expect(p.ok).toBe(true);
+  });
+
+  it("a run over the limit is refused at once and audited, not queued; another tenant's gets in", async () => {
+    const r = await rig({ rateLimit: { concurrency: 1 } });
+    const held = await hold(r, 1, { partition: "a" });
+    for (let i = 0; i < 3; i++) {
+      expect((await soon(r.run("return 2", { partition: "a" }))).error).toEqual({ code: "busy", message: "1 programs are already running for this caller (the gate's rate limit is 1); try again shortly" });
+    }
+    expect((await soon(r.run("return 3", { partition: "b" }))).result).toBe(3);
+    expect(r.entries(EXEC).filter((e) => e.outcome === "error").map((e) => e.error)).toEqual(Array(3).fill(expect.stringMatching(/^busy: 1 programs/)));
+    r.release();
+    expect((await held[0]!).result).toBe("done");
+    expect((await soon(r.run("return 2", { partition: "a" }))).result).toBe(2); // the refusals took no slot
+  });
+
+  it("callers with neither a principal nor a partition share one bucket", async () => {
+    const r = await rig({ rateLimit: { concurrency: 2 } });
+    await hold(r, 2);
+    expect((await soon(r.run("return 1"))).error?.code).toBe("busy");
+    expect((await soon(r.run("return 1", { principal: "alice" }))).result).toBe(1);
+  });
+
+  it("a run that throws or is cancelled gives its slot back", async () => {
+    const r = await rig({ rateLimit: { concurrency: 1 }, codeMode: { limits: { maxConcurrentRuns: 1 } } });
+    const alice = { principal: "alice" };
+    expect((await soon(r.run("throw new Error('no')", alice))).ok).toBe(false);
+    expect((await soon(r.run("return 1", alice))).result).toBe(1);
+    const stop = new AbortController();
+    const cancelled = failure(r.run("return await gate.up.wait({})", alice, stop.signal));
+    await until(() => expect(r.waiting).toHaveLength(1));
+    stop.abort();
+    expect(await cancelled).toBeDefined();
+    await until(() => expect(r.entries(EXEC).at(-1)?.error).toMatch(/^cancelled/));
+    expect((await soon(r.run("return 2", alice))).result).toBe(2);
+  });
+
+  it("a keyFn that throws refuses the run and the search, audited, and takes no slot", async () => {
+    let broken = true;
+    const r = await rig({ codeMode: { limits: { maxConcurrentRuns: 1 } }, rateLimit: { concurrency: 1, keyFn: () => { if (broken) throw new Error("no key"); return "k"; } } });
+    expect((await failure(r.run("return 1")))?.message).toMatch(/no key/);
+    expect((await failure(r.search()))?.message).toMatch(/no key/);
+    expect(r.entries(EXEC)).toMatchObject([{ outcome: "error", error: "no key" }]);
+    expect(r.entries(SEARCH)).toMatchObject([{ outcome: "error", error: "no key" }]);
+    broken = false;
+    expect((await r.run("return 1")).result).toBe(1);
+    expect(await r.search()).toContain("up");
   });
 
   it("uses the configured keyFn, and a key that ignores the server does not deadlock a run against its own calls", async () => {
@@ -175,15 +233,6 @@ describe("rateLimit for the two tools themselves", () => {
 });
 
 describe("limits.maxRunsPerPrincipal", () => {
-  /** Start `n` runs that wait on the upstream and return once they all do. */
-  const hold = async (r: Awaited<ReturnType<typeof rig>>, n: number, meta?: Record<string, unknown>) => {
-    const target = r.waiting.length + n;
-    const runs = Array.from({ length: n }, () => r.run("return await gate.up.wait({})", meta));
-    for (const run of runs) run.catch(() => {}); // a test may end while they are still held
-    await until(() => expect(r.waiting).toHaveLength(target));
-    return runs;
-  };
-
   it("one principal cannot take every slot: with the defaults its third run is refused and another caller still gets in", async () => {
     const r = await rig();
     const held = await hold(r, 2, { principal: "alice" });

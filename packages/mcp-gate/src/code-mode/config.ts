@@ -33,6 +33,7 @@ export interface CodeModeLimits {
    * `_meta.principal`, else the tenant partition (`partitionFrom`); a caller with neither is limited only by
    * `maxConcurrentRuns`. Default half of `maxConcurrentRuns`, rounded up (2 with its default of 4), ceiling 64.
    * Set it to the value of `maxConcurrentRuns` for no per-caller limit.
+   * With `rateLimit` set, `rateLimit.concurrency` also caps one caller's runs (see `GateConfig.codeMode`).
    */
   maxRunsPerPrincipal?: number;
   /** Largest `gate_search_api` answer, in characters. Default 8000, ceiling 100000. */

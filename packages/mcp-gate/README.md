@@ -559,7 +559,8 @@ or handler, and cannot answer; when the run ends its pending approvals are withd
 `"gate_search_api"`. A function policy decides as for any call (`gate_execute` is marked `destructive`). `deny` and `approve` globs match `gate.gate_execute` /
 `gate.gate_search_api`. An `allow` list that names neither tool still allows both, so one written for your upstreams keeps working; one that names either decides
 for both. `denyDestructive` does not apply to them, only to the calls a program makes. They stay in `tools/list` when denied. `rateLimit` applies with the same key
-(`gate` and the tenant, or your `keyFn`) in buckets of its own. An upstream you name `gate` shares the `gate.` prefix, so a glob like `gate.*` covers both.
+(`gate` and the tenant, or your `keyFn`) in buckets of their own. Runs are counted per key and caller, so two principals of one tenant do not hold each other's
+slots, and a run over `concurrency` is refused with `busy`, not queued. Searches are counted apart from runs, so a run never holds one up. An upstream you name `gate` shares the `gate.` prefix, so a glob like `gate.*` covers both.
 
 ```ts
 policy: { deny: ["gate.gate_execute"] },              // search only
@@ -570,7 +571,7 @@ policy: (req) => (req.target === "gate_execute" && req.context?.meta?.principal 
 **Sandbox.** The program runs in QuickJS compiled to WebAssembly (no host bindings: no `process`, `require`, `import`, `fetch`, timers, files), inside a
 child process started with `node --permission` (no network, files, child processes or workers; an empty environment), which the gate kills at the wall-clock
 limit. Limits (all under `codeMode.limits`): 30 s wall clock, 5 s of the program's own compute, 64 MiB memory, 200 tool calls, 16,000 bytes of result,
-20,000 bytes of source, 4 concurrent runs, 2 per caller (`maxRunsPerPrincipal`: by `_meta.principal`, else the partition; callers with neither share the 4); a run that exceeds one is stopped and reported with a code
+20,000 bytes of source, 4 concurrent runs, 2 per caller (`maxRunsPerPrincipal`: by `_meta.principal`, else the partition; callers with neither share the 4; a lower `rateLimit.concurrency` applies too); a run that exceeds one is stopped and reported with a code
 (`timeout`, `limit_cpu`, `limit_memory`, `limit_calls`, ...) and the gate keeps serving. The compute limit is kept twice: by the engine, which stops
 tight loops, and by the gate, which kills the sandbox process when a run has computed for `cpuMs` plus half a second (this is what stops a program
 made of long native operations). The worst case is one core per run for `cpuMs`, `maxConcurrentRuns` at a time.

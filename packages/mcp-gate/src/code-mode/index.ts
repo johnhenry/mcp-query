@@ -8,7 +8,7 @@
 // Nothing in this file decides what such a call may do; it only carries it to the place that does.
 //
 // The two tools themselves do not pass that chain (they belong to no upstream), so they are put before the same
-// `policy`, approval and `rateLimit` here, before a run or a search starts.
+// `policy`, approval and `rateLimit` here, before a run or a search starts. A run over a limit is refused, not queued.
 //
 // Node only (it starts a process). Never imported by the browser entry.
 
@@ -42,10 +42,16 @@ export interface CodeModeHooks {
   /** The approval hook for "approve" verdicts; without it they are denied, as for any call. */
   onApprove?: (req: AuthzRequest) => Promise<void>;
   /**
-   * Rate limiter for the two tools. It must not share buckets with the one in the client's chain: a run keeps its
-   * slot while its own calls wait for theirs, so a shared bucket (a `keyFn` that ignores the server) would deadlock.
+   * The gate's `rateLimit`, for the two tools. Neither tool shares buckets with the client's chain or with the other:
+   * a run keeps its slot while its own calls wait for theirs, so a shared bucket (a `keyFn` that ignores the server)
+   * would deadlock, and a run would hold up searches.
    */
-  rateLimit?: RequestInterceptor;
+  rateLimit?: {
+    /** For searches: waits its turn, like any call. A search is answered in one step, so it holds a slot for no time. */
+    search: RequestInterceptor;
+    /** For runs, per key AND caller: at most this many at once. A run over it is refused (`busy`), never queued. */
+    runs: { concurrency: number; keyFn: (op: Operation) => string };
+  };
   /** The gate's tenant key for a caller's `_meta`. */
   partitionFrom?: (meta: Record<string, unknown> | undefined) => string | undefined;
 }
@@ -166,15 +172,25 @@ function callError(e: unknown): { code: string; message: string } {
 export function createCodeMode(setting: ResolvedCodeMode, hooks: CodeModeHooks): CodeMode {
   const { limits } = setting;
   let active = 0;
-  /** Runs executing right now, by caller (see `callerKey`). */
+  /** Runs executing right now, by caller (see `callerKey`) and by rate-limit bucket (see `runBucket`). */
   const activeBy = new Map<string, number>();
+  const activeIn = new Map<string, number>();
+  const leave = (counts: Map<string, number>, key: string | undefined): void => {
+    if (key === undefined) return;
+    const left = (counts.get(key) ?? 1) - 1;
+    if (left > 0) counts.set(key, left);
+    else counts.delete(key);
+  };
   const judge = hooks.policy ? authorize(codeModePolicy(hooks.policy), { onApprove: hooks.onApprove }) : undefined;
   const scrub = <T,>(v: T): T => (hooks.redact?.length ? redactValue(hooks.redact, v) : v);
   const audit = (ctx: GatewayLocalToolContext, target: string, kind: CallAuditEntry["kind"], t0: number, outcome: CallAuditEntry["outcome"], error?: string, run?: CallRunInfo): void =>
     hooks.audit({ at: t0, ms: Date.now() - t0, server: CODE_MODE_SERVER, kind, target, principal: ctx.meta?.principal, outcome, ...(error ? { error } : {}), ...(run ? { run } : {}) });
 
-  /** Policy, approval and rate limit for one call of the two tools, then `go`. A refusal is audited and thrown, as for a direct call. */
-  const admit = async (target: string, kind: CallAuditEntry["kind"], args: Record<string, unknown>, ctx: GatewayLocalToolContext, go: () => Promise<ToolResult>): Promise<ToolResult> => {
+  /**
+   * Policy and approval for one call of the two tools, then `go`. A refusal is audited and thrown, as for a direct call.
+   * `go` calls `start` once nothing is left that can refuse; from there on it does its own auditing.
+   */
+  const admit = async (target: string, kind: CallAuditEntry["kind"], args: Record<string, unknown>, ctx: GatewayLocalToolContext, go: (op: Operation, start: () => void) => Promise<ToolResult>): Promise<ToolResult> => {
     const t0 = Date.now();
     let admitted = false;
     try {
@@ -188,9 +204,8 @@ export function createCodeMode(setting: ResolvedCodeMode, hooks: CodeModeHooks):
         context: { ...(partition !== undefined ? { partition } : {}), ...(ctx.meta ? { meta: ctx.meta } : {}), routing: { method: "tools/call", name: target } },
         state: {},
       };
-      const run = () => ((admitted = true), go());
-      const limited = (o: Operation) => (hooks.rateLimit ? hooks.rateLimit(o, run) : run());
-      return (await (judge ? judge(op, limited) : limited(op))) as ToolResult;
+      const run = (o: Operation) => go(o, () => void (admitted = true));
+      return (await (judge ? judge(op, run) : run(op))) as ToolResult;
     } catch (e) {
       if (!admitted) audit(ctx, target, kind, t0, (e as { code?: unknown } | null)?.code === -32003 ? "denied" : "error", e instanceof Error ? e.message : String(e));
       throw e;
@@ -205,6 +220,12 @@ export function createCodeMode(setting: ResolvedCodeMode, hooks: CodeModeHooks):
     return partition ? `partition:${partition}` : undefined;
   };
 
+  /**
+   * The rate-limit bucket of a run: the configured key plus the caller, so callers under one key (two principals of one
+   * tenant) do not hold each other's slots. Callers with neither a principal nor a partition share the key's bucket.
+   */
+  const runBucket = (op: Operation, caller: string | undefined): string | undefined => (hooks.rateLimit ? JSON.stringify([hooks.rateLimit.runs.keyFn(op), caller ?? null]) : undefined);
+
   const entriesOf = (ctx: GatewayLocalToolContext): CatalogEntry[] => ctx.listTools().map((e) => ({ server: e.server, name: e.name, tool: e.tool }));
 
   // ── gate_search_api ──
@@ -215,7 +236,10 @@ export function createCodeMode(setting: ResolvedCodeMode, hooks: CodeModeHooks):
     if (limit !== undefined && !isInt(limit, 1, 25)) return fail("invalid", "`limit` must be an integer from 1 to 25");
     if (offset !== undefined && !isInt(offset, 0, 1_000_000)) return fail("invalid", "`offset` must be a non-negative integer");
     if (detail !== undefined && detail !== "full" && detail !== "brief") return fail("invalid", '`detail` must be "full" or "brief"');
-    return admit(SEARCH_TOOL, "list", args, ctx, async () => answer(args, ctx));
+    return admit(SEARCH_TOOL, "list", args, ctx, async (op, start) => {
+      const run = async (): Promise<ToolResult> => (start(), answer(args, ctx));
+      return (await (hooks.rateLimit ? hooks.rateLimit.search(op, run) : run())) as ToolResult;
+    });
   };
   const answer = (args: Record<string, unknown>, ctx: GatewayLocalToolContext): ToolResult => {
     const t0 = Date.now();
@@ -238,18 +262,28 @@ export function createCodeMode(setting: ResolvedCodeMode, hooks: CodeModeHooks):
     if (typeof code !== "string" || !code.trim()) return fail("invalid", "`code` must be a non-empty string");
     if (Buffer.byteLength(code) > limits.maxSourceBytes) return fail("too_large", `the program is larger than ${limits.maxSourceBytes} bytes; send a shorter one`);
     if (timeoutMs !== undefined && !isInt(timeoutMs, 100, 600_000)) return fail("invalid", "`timeoutMs` must be an integer from 100 to 600000");
-    return admit(EXECUTE_TOOL, "call", args, ctx, () => execProgram(code, timeoutMs, ctx));
+    return admit(EXECUTE_TOOL, "call", args, ctx, async (op, start) => {
+      const caller = callerKey(ctx);
+      const bucket = runBucket(op, caller); // may throw (the operator's `keyFn`): still a refusal, so before `start`
+      start();
+      return execProgram(code, timeoutMs, ctx, caller, bucket);
+    });
   };
-  const execProgram = async (code: string, timeoutMs: number | undefined, ctx: GatewayLocalToolContext): Promise<ToolResult> => {
+  const execProgram = async (code: string, timeoutMs: number | undefined, ctx: GatewayLocalToolContext, caller: string | undefined, bucket: string | undefined): Promise<ToolResult> => {
     const t0 = Date.now();
-    const caller = callerKey(ctx);
+    // Every limit on runs is checked here, in one synchronous step that takes all the slots or none: a run over any of
+    // them is refused, never queued, so nothing waits while holding a slot.
     const mine = caller === undefined ? 0 : (activeBy.get(caller) ?? 0);
+    const inBucket = bucket === undefined ? 0 : (activeIn.get(bucket) ?? 0);
+    const perBucket = hooks.rateLimit?.runs.concurrency ?? Infinity;
     const busy =
       active >= limits.maxConcurrentRuns
         ? `${active} programs are already running (the limit is ${limits.maxConcurrentRuns}); try again shortly`
         : mine >= limits.maxRunsPerPrincipal
           ? `you already have ${mine} programs running (the limit per caller is ${limits.maxRunsPerPrincipal}); try again shortly`
-          : undefined;
+          : !(inBucket < perBucket)
+            ? `${inBucket} programs are already running for this caller (the gate's rate limit is ${perBucket}); try again shortly`
+            : undefined;
     if (busy) {
       audit(ctx, EXECUTE_TOOL, "call", t0, "error", `busy: ${busy}`);
       return fail("busy", busy);
@@ -317,6 +351,7 @@ export function createCodeMode(setting: ResolvedCodeMode, hooks: CodeModeHooks):
 
     active++;
     if (caller !== undefined) activeBy.set(caller, mine + 1);
+    if (bucket !== undefined) activeIn.set(bucket, inBucket + 1);
     let outcome: SandboxOutcome;
     try {
       outcome = await runInSandbox({
@@ -333,11 +368,8 @@ export function createCodeMode(setting: ResolvedCodeMode, hooks: CodeModeHooks):
       outcome = { ok: false, truncated: false, logs: "", logsTruncated: false, calls: 0, ms: Date.now() - t0, error: { code: e instanceof SandboxUnavailableError ? "sandbox_unavailable" : "error", message: e instanceof Error ? e.message : String(e) } };
     } finally {
       active--;
-      if (caller !== undefined) {
-        const left = (activeBy.get(caller) ?? 1) - 1;
-        if (left > 0) activeBy.set(caller, left);
-        else activeBy.delete(caller);
-      }
+      leave(activeBy, caller);
+      leave(activeIn, bucket);
       ended = true;
       ctx.signal?.removeEventListener("abort", onOuterAbort);
       aborter.abort(); // calls still in flight (a waiting approval, a slow upstream) are told the run is over
