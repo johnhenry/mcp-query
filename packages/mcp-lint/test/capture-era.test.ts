@@ -1,14 +1,15 @@
 // mcp-lint (non-probe) captures with --era auto by default; a legacy-only server must lint exactly as before.
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, it, expect, afterEach, vi } from "vitest";
+import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import { run } from "../src/cli.js";
 import { lintContract } from "../src/lint.js";
 import { formatLint } from "../src/report.js";
 import type { Contract } from "../../mcp-contract/src/index.js";
 import { runCli } from "../../mcp-contract/test/helpers/cliHarness.js";
+import { logSpawns } from "../../mcp-contract/test/helpers/spawnLog.js";
 
 vi.setConfig({ testTimeout: 60_000 }); // each test spawns real server processes; slow on a loaded CI runner
 
@@ -34,6 +35,11 @@ const alive = (pid: number): boolean => {
 
 const dirs: string[] = [];
 const savedEnv = process.env.MCPQ_ERA_PROBE_TIMEOUT_MS;
+// Servers that do answer the probe get plenty of time to boot (the 5 s default can pass first on a busy machine);
+// the tests of a server that never answers set a short limit themselves.
+beforeEach(() => {
+  process.env.MCPQ_ERA_PROBE_TIMEOUT_MS = "30000";
+});
 afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
   if (savedEnv === undefined) delete process.env.MCPQ_ERA_PROBE_TIMEOUT_MS;
@@ -108,15 +114,18 @@ describe("mcp-lint --era", () => {
 
   it("a server that never answers the probe cannot hang the lint (bounded, legacy, no process left running)", async () => {
     process.env.MCPQ_ERA_PROBE_TIMEOUT_MS = "400";
-    const mark = join(tmp(), "marks");
     const cfg = join(tmp(), "servers.json");
-    writeFileSync(cfg, JSON.stringify({ mcpServers: { quiet: { command: process.execPath, args: [LEGACY_ONLY], env: { FIXTURE_MARK: mark, FIXTURE_MODE: "silent" } } } }));
-    const started = Date.now();
-    const r = await runCli(run, ["--server", "quiet", "--config", cfg]);
-    expect(Date.now() - started).toBeLessThan(8000);
-    expect(r.err).toContain("cache-hints: not evaluated");
-    const pids = (existsSync(mark) ? readFileSync(mark, "utf8").trim().split("\n") : []).filter((l) => l.startsWith("start")).map((l) => Number(l.split(" ")[1]));
-    expect(pids).toHaveLength(2);
-    await until(() => pids.every((p) => !alive(p)));
+    writeFileSync(cfg, JSON.stringify({ mcpServers: { quiet: { command: process.execPath, args: [LEGACY_ONLY], env: { FIXTURE_MODE: "silent" } } } }));
+    const { spawns, restore } = logSpawns(LEGACY_ONLY);
+    try {
+      const r = await runCli(run, ["--server", "quiet", "--config", cfg]);
+      expect(r.err).toContain("cache-hints: not evaluated");
+      expect(spawns).toHaveLength(2);
+      // From one spawn to the next is the probe timeout plus the reaping, however slowly the servers boot.
+      expect(spawns[1]!.at - spawns[0]!.at).toBeLessThan(8000);
+      await until(() => spawns.every((s) => !alive(s.pid)));
+    } finally {
+      restore();
+    }
   });
 });

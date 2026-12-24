@@ -3,9 +3,10 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, it, expect, afterEach, vi } from "vitest";
+import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import { run } from "../src/cli.js";
 import { renderMarkdown } from "../src/render.js";
+import { logSpawns } from "../../mcp-contract/test/helpers/spawnLog.js";
 
 vi.setConfig({ testTimeout: 60_000 }); // each test spawns real server processes; slow on a loaded CI runner
 
@@ -14,8 +15,16 @@ const LEGACY_ONLY = fileURLToPath(new URL("../../mcp-contract/test/helpers/legac
 const target = (script: string): string[] => ["--command", process.execPath, "--args", script];
 
 const dirs: string[] = [];
+const savedEnv = process.env.MCPQ_ERA_PROBE_TIMEOUT_MS;
+// Servers that do answer the probe get plenty of time to boot (the 5 s default can pass first on a busy machine);
+// the test of a server that never answers sets a short limit itself.
+beforeEach(() => {
+  process.env.MCPQ_ERA_PROBE_TIMEOUT_MS = "30000";
+});
 afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  if (savedEnv === undefined) delete process.env.MCPQ_ERA_PROBE_TIMEOUT_MS;
+  else process.env.MCPQ_ERA_PROBE_TIMEOUT_MS = savedEnv;
 });
 async function docs(argv: string[]): Promise<string> {
   const d = mkdtempSync(join(tmpdir(), "docs-era-"));
@@ -58,19 +67,19 @@ describe("mcp-docs --era", () => {
   });
 
   it("a server that never answers the probe does not hang the docs run (bounded, then legacy)", async () => {
-    const saved = process.env.MCPQ_ERA_PROBE_TIMEOUT_MS;
     process.env.MCPQ_ERA_PROBE_TIMEOUT_MS = "400";
+    const { spawns, restore } = logSpawns(LEGACY_ONLY);
     try {
       const d = mkdtempSync(join(tmpdir(), "docs-era-"));
       dirs.push(d);
       const cfg = join(d, "servers.json");
       writeFileSync(cfg, JSON.stringify({ mcpServers: { quiet: { command: process.execPath, args: [LEGACY_ONLY], env: { FIXTURE_MODE: "silent" } } } }));
-      const started = Date.now();
       expect(await docs(["--server", "quiet", "--config", cfg])).toContain("legacy era");
-      expect(Date.now() - started).toBeLessThan(8000);
+      expect(spawns).toHaveLength(2);
+      // From one spawn to the next is the probe timeout plus the reaping, however slowly the servers boot.
+      expect(spawns[1]!.at - spawns[0]!.at).toBeLessThan(8000);
     } finally {
-      if (saved === undefined) delete process.env.MCPQ_ERA_PROBE_TIMEOUT_MS;
-      else process.env.MCPQ_ERA_PROBE_TIMEOUT_MS = saved;
+      restore();
     }
   });
 
