@@ -1,5 +1,17 @@
 # @johnhenry/mcp-record
 
+## 0.2.2
+
+### Patch Changes
+
+- Updated dependencies [3852200]
+- Updated dependencies [333eedb]
+- Updated dependencies [fe4b07e]
+- Updated dependencies [070c709]
+- Updated dependencies [c4c2dbb]
+  - @johnhenry/mcp-query@0.10.0
+  - @johnhenry/mcp-contract@0.2.2
+
 ## 0.2.1
 
 ### Patch Changes
