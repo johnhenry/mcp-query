@@ -598,7 +598,7 @@ function buildGatewayServer(client: MCPClient, opts: GatewayOptions = {}, ids: T
     const meta = upstreamMeta(callerMeta, client.connection(s), {});
     const route = routing("tools/call", { name: qualifiedName, arguments: args }, def?.inputSchema);
     const res = await viaUpstream(s, () =>
-      client.callTool(`${s}.${tool}`, args, { signal: o?.signal, context: { ...(meta ? { meta } : {}), routing: route, ...(o?.run ? { run: o.run } : {}) } }),
+      client.callTool(`${s}.${tool}`, args, { signal: o?.signal, context: { ...(meta ? { meta } : {}), routing: route, ...(o?.run ? { run: o.run } : {}) }, ...(ownAnswers(s) ? {} : { interaction: {} }) }),
     );
     if (isInputRequiredResult(res) || isTaskShaped(res)) {
       throw new MCPError("protocol", `${qualifiedName} answered with ${isTaskShaped(res) ? "a task" : "a request for input"}, which cannot be completed from here`, s);
@@ -699,7 +699,7 @@ function buildGatewayServer(client: MCPClient, opts: GatewayOptions = {}, ids: T
     const declared = declaredExtensions(opts.extensions, server, ctx as never, callerMeta);
     // Skill files: the upstream's verified bytes, untouched, from the upstream the (namespaced) URI names.
     if (req.params.uri.startsWith("skill://") && Object.hasOwn(declared, SKILLS_EXT)) {
-      const file = await readSkillFileFor(client, namespace, req.params.uri, skillCallContext(callerMeta, partitionOf(callerMeta)), opts.skillFilter);
+      const file = await readSkillFileFor(client, namespace, req.params.uri, { context: skillCallContext(callerMeta, partitionOf(callerMeta)), refuseInput: (s) => !ownAnswers(s) }, opts.skillFilter);
       if (file) return file as never;
     }
     const s = findResourceServer(req.params.uri);

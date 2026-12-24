@@ -313,6 +313,7 @@ What forwarding does and does not do:
 - **Unlisted resources and other requests.** A read of a resource that policy hides from the list follows the
   mode of its upstream too. A `tasks/*` or passed-through extension request that is itself answered with a request
   for input is refused (`-32003`) under `"deny"` and `"forward"`: only the three methods above can carry a round.
+  Skill requests are refused the same way; a server whose skill list is refused is left out of `skills/list`.
 - **2025-era upstreams are relayed too** ([below](#relaying-a-2025-era-upstreams-elicitation)).
 - **Never cached.** An interim `input_required` result is not a tool result and is never
   written to the cache, even for a `readOnlyHint` tool.

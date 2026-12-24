@@ -3,6 +3,8 @@
 // host handlers) passes a `ToolInteraction` on the call; the gateway uses this to forward
 // the round to its own consumer and to route the consumer's retry back to the same call.
 
+import { MCPError } from "./types.js";
+
 /** MRTR retry params for one call: what the previous `input_required` round asked for, answered. */
 export interface ToolInteraction {
   /** The consumer's answers, keyed like the `inputRequests` of the previous round. */
@@ -14,6 +16,42 @@ export interface ToolInteraction {
    * sent anywhere: read by `describeInteraction` so the audit entry can say what was scrubbed.
    */
   answers?: { redactedFields?: string[]; declined?: string[] };
+}
+
+/** Thrown for an upstream request for input that may be neither answered nor relayed. -32003, as an authorization refusal. */
+export function inputRefused(server: string, method: string): MCPError {
+  return new MCPError("protocol", `denied: ${server} answered ${method} with a request for input, which this gateway does not relay`, server, -32003);
+}
+
+/**
+ * A view of the SDK client whose requests hand an `input_required` answer back (its own handlers are not used) and
+ * fail with {@link inputRefused}. Covers the calls the SDK's extension clients make: `request` and `readResource`.
+ */
+export function refusingInput<T extends object>(sdk: T, server: string): T {
+  const target = sdk as Record<string | symbol, unknown>;
+  const manual = (o: unknown) => ({ ...(o as object | undefined), allowInputRequired: true });
+  const checked = async (method: string, sent: unknown): Promise<unknown> => {
+    const res = await sent;
+    // `_readResource` wraps the answer as `{ result, cached }`.
+    if (isInputRequiredResult(res) || isInputRequiredResult((res as { result?: unknown } | undefined)?.result)) throw inputRefused(server, method);
+    return res;
+  };
+  return new Proxy(sdk, {
+    get(_t, prop) {
+      const v = target[prop];
+      if (typeof v !== "function") return v;
+      const call = (...a: unknown[]) => (v as (...a: unknown[]) => unknown).apply(sdk, a);
+      // `request(req, options)` or `request(req, schema, options)`; a schema has a `parse` or a Standard Schema key.
+      if (prop === "request") {
+        return (req: { method: string }, a?: unknown, b?: unknown) => {
+          const schema = a !== undefined && a !== null && ("parse" in (a as object) || "~standard" in (a as object));
+          return checked(req.method, schema ? call(req, a, manual(b)) : call(req, manual(a)));
+        };
+      }
+      if (prop === "readResource" || prop === "_readResource") return (params: unknown, o?: unknown) => checked("resources/read", call(params, manual(o)));
+      return call;
+    },
+  });
 }
 
 /** The neutral shape of an `input_required` result as the SDK hands it back (manual mode). */

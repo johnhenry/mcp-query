@@ -21,7 +21,7 @@ import type { MCPClient, CallAuditEntry, CallContext } from "../core/client.js";
 import type { ServerConnection } from "../core/connection.js";
 import { SKILLS_EXT } from "../core/skillsExt.js";
 import { TASKS_EXT, isTaskShaped } from "../core/tasksExt.js";
-import type { Skill, SkillEntry } from "../core/skills.js";
+import type { Skill, SkillEntry, SkillOpts } from "../core/skills.js";
 import type { RoutingInfo } from "../core/routingHeaders.js";
 import type { CacheKey } from "../core/keys.js";
 
@@ -357,6 +357,7 @@ export function installExtensionHandlers(h: ExtensionHost): void {
     return Object.keys(env).length ? { ...(base ?? {}), ...env } : base;
   };
   const manual = (s: string) => manualRounds(h, s);
+  const refuseInput = (s: string) => !(h.ownAnswers?.(s) ?? true);
   const who = (meta: Record<string, unknown> | undefined) => ({ partition: h.partitionOf(meta), principal: meta?.principal });
   const contextOf = (meta: Record<string, unknown> | undefined, declared: Declared, conn: ServerConnection | undefined, routing?: RoutingInfo): CallContext => {
     const partition = h.partitionOf(meta);
@@ -435,7 +436,7 @@ export function installExtensionHandlers(h: ExtensionHost): void {
   server.setRequestHandler("skills/list" as never, { params: looseParams } as never, (async (p: never, c: never) => {
     const { meta } = require(SKILLS_EXT, c, p, "skills/list");
     const context = skillContext(meta, "skills/list");
-    const skills = await client.listSkills(undefined, { context });
+    const skills = await client.listSkills(undefined, { context, refuseInput });
     const partition = context.partition;
     const ttls = skillServers().map((s) => hintOf({ kind: "skillList", server: s, partition }).ttlMs).filter((t): t is number => t !== undefined);
     return {
@@ -448,9 +449,9 @@ export function installExtensionHandlers(h: ExtensionHost): void {
   server.setRequestHandler("skills/get" as never, { params: looseParams.extend({ uri: z.string() }) } as never, (async (p: { uri: string; _meta?: Record<string, unknown> }, c: never) => {
     const { meta } = require(SKILLS_EXT, c, p, "skills/get");
     const context = skillContext(meta, "skills/get", p);
-    const at = await locateSkillFile(client, h.namespace, p.uri, context);
+    const at = await locateSkillFile(client, h.namespace, p.uri, { context, refuseInput });
     if (!at || !(h.skillFilter?.(at.server, at.upstreamUri) ?? true)) throw new ProtocolError(INVALID_PARAMS, `unknown skill ${p.uri}`, { uri: p.uri });
-    const skill = await client.getSkill(at.upstreamUri, at.server, { context });
+    const skill = await client.getSkill(at.upstreamUri, at.server, { context, refuseInput });
     return { skill: toGatewaySkill(skill, h.namespace), cacheScope: "private", ...hintOf({ kind: "skill", server: at.server, uri: at.upstreamUri, partition: context.partition }) } as never;
   }) as never);
 
@@ -469,7 +470,7 @@ export function installExtensionHandlers(h: ExtensionHost): void {
         // Read through the chain with the consumer's own context, so the principal's policy applies to the listing too.
         let inputSchema: unknown;
         if (EVENT_ARGUMENT_METHODS.has(method) && typeof wire.name === "string") {
-          const types = await client.listEvents(target, { context: contextOf(meta, declared, client.connection(target)) }).catch(() => []);
+          const types = await client.listEvents(target, { context: contextOf(meta, declared, client.connection(target)), refuseInput }).catch(() => []);
           inputSchema = types.find((t) => t.name === wire.name)?.inputSchema;
         }
         // Verify the consumer's routing headers against the body here too (the HTTP guard has no event schema before this point).
@@ -566,7 +567,7 @@ export function toGatewaySkill(skill: Skill, namespace: boolean): SkillEntry {
 }
 
 /** Which upstream (and which upstream URI) a gateway skill URI names. */
-export async function locateSkillFile(client: MCPClient, namespace: boolean, uri: string, context: CallContext): Promise<{ server: string; upstreamUri: string } | undefined> {
+export async function locateSkillFile(client: MCPClient, namespace: boolean, uri: string, opts: SkillOpts): Promise<{ server: string; upstreamUri: string } | undefined> {
   if (!uri.startsWith(SCHEME)) return undefined;
   if (namespace) {
     const rest = uri.slice(SCHEME.length);
@@ -576,7 +577,7 @@ export async function locateSkillFile(client: MCPClient, namespace: boolean, uri
     return client.connection(server)?.supports("skills") ? { server, upstreamUri: `${SCHEME}${rest.slice(slash + 1)}` } : undefined;
   }
   // Not namespaced: the first upstream that lists the URI (or a file of a skill it lists) wins.
-  for (const s of await client.listSkills(undefined, { context })) {
+  for (const s of await client.listSkills(undefined, opts)) {
     if (s.uri === uri || (s.resources !== "dynamic" && s.resources.some((r) => r.uri === uri))) return { server: s.server, upstreamUri: uri };
   }
   return undefined;
@@ -591,16 +592,16 @@ export async function readSkillFileFor(
   client: MCPClient,
   namespace: boolean,
   uri: string,
-  context: CallContext,
+  opts: SkillOpts,
   skillFilter?: (server: string, uri: string) => boolean,
 ): Promise<{ contents: Array<Record<string, unknown>> } | undefined> {
-  const at = await locateSkillFile(client, namespace, uri, context);
+  const at = await locateSkillFile(client, namespace, uri, opts);
   if (!at) return undefined;
-  const skills = await client.listSkills(at.server, { context });
+  const skills = await client.listSkills(at.server, opts);
   const root = (u: string) => u.slice(0, u.lastIndexOf("/") + 1);
   const skill = skills.find((k) => k.uri === at.upstreamUri || (k.resources === "dynamic" ? at.upstreamUri.startsWith(root(k.uri)) : k.resources.some((r) => r.uri === at.upstreamUri)));
   if (!skill || !(skillFilter?.(skill.server, skill.uri) ?? true)) throw new ProtocolError(INVALID_PARAMS, `unknown resource ${uri}`, { uri });
-  const file = await client.readSkillFile(skill, at.upstreamUri === skill.uri ? undefined : at.upstreamUri, { context });
+  const file = await client.readSkillFile(skill, at.upstreamUri === skill.uri ? undefined : at.upstreamUri, opts);
   let text: string | undefined;
   try {
     text = new TextDecoder("utf-8", { fatal: true }).decode(file.bytes);

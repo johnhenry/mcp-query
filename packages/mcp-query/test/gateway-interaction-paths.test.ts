@@ -7,6 +7,8 @@ import { MCPClient, type CallAuditEntry, type MCPClientConfig } from "../src/cor
 import { MockMCPServer } from "../src/testing/mockServer.js";
 import { createGateway, type GatewayOptions } from "../src/server/gateway.js";
 import { listFilter } from "../src/server/listFilter.js";
+import { skillsSdkAvailable } from "../src/core/skills.js";
+import { SKILLS_EXT } from "../src/core/skillsExt.js";
 import { TASKS_EXT } from "../src/core/tasksExt.js";
 import { sdkSupportsModernTasks } from "../src/core/tasksProbe.js";
 
@@ -144,5 +146,116 @@ describe("a tasks/* or extension request answered with a request for input", () 
     const { taskId } = await request("tools/call", { name: "a.job", arguments: {} });
     await request("tasks/get", { taskId });
     expect([own.length, asked.length]).toEqual([1, 0]);
+  });
+});
+
+describe("the gateway's own skill and event listing requests, answered with a request for input", async () => {
+  const EVENTS_EXT = "io.modelcontextprotocol/events";
+  const text = "---\nname: k\ndescription: d\n---\nhi";
+  const uri = "skill://k/SKILL.md";
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
+  const digest = `sha256:${[...hash].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+  const skill = { uri, frontmatter: { name: "k", description: "d" }, resources: [{ uri, digest, size: text.length, mimeType: "text/markdown" }] };
+  const answers: Record<string, unknown> = {
+    "skills/list": { skills: [skill] },
+    "skills/get": { skill },
+    "resources/read": { contents: [{ uri, text, mimeType: "text/markdown" }] },
+    "events/list": { events: [] },
+    "events/poll": { polled: true },
+  };
+
+  /** An upstream that asks for input on `ask` every time until it gets an answer. */
+  async function skillRig(interactions: GatewayOptions["interactions"], ask: string) {
+    const up = new MockMCPServer({ tools: [], resources: [{ uri: "note:///r", name: "r", read: () => ({ text: "" }) }] } as never, { era: "modern" });
+    const own: unknown[] = [];
+    const audit: CallAuditEntry[] = [];
+    const transport = () => {
+      const t = up.transport() as unknown as { send: (m: { id?: unknown; method?: string; params?: { inputResponses?: unknown } }, o?: unknown) => Promise<void>; onmessage?: (m: unknown) => void };
+      const send = t.send.bind(t);
+      t.send = async (m, o) => {
+        if (!m.method || !answers[m.method]) return send(m, o);
+        const result = m.method === ask && !m.params?.inputResponses ? ROUND : { resultType: "complete", ttlMs: 0, cacheScope: "private", ...(answers[m.method] as object) };
+        queueMicrotask(() => t.onmessage?.({ jsonrpc: "2.0", id: m.id, result }));
+      };
+      return t;
+    };
+    const client = new MCPClient({
+      servers: { a: { transport: transport as never } },
+      versions: ["2026-07-28"],
+      handlers: { elicitation: async (r: unknown) => (own.push(r), { action: "accept", content: {} }) } as never,
+      onCall: (e) => void audit.push(e),
+    });
+    await client.connect();
+    (client.connection("a")!.capabilities as { extensions?: Record<string, object> }).extensions = { [SKILLS_EXT]: {}, [EVENTS_EXT]: {} };
+    const gateway = createGateway(client, { interactions, extensions: { passthrough: { [EVENTS_EXT]: { methods: ["events/poll"] } } } });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await gateway.connect(st);
+    const consumer = new Client({ name: "c", version: "1" }, { capabilities: { elicitation: { form: {} }, extensions: { [SKILLS_EXT]: {}, [EVENTS_EXT]: {} } } as never });
+    consumer.setRequestHandler("elicitation/create", async () => { throw new Error("the consumer must not be asked"); });
+    await consumer.connect(ct);
+    closers.push(async () => { await consumer.close(); await gateway.close(); await client.close(); await up.close(); });
+    const request = (method: string, params: Record<string, unknown>) => consumer.request({ method, params } as never, loose as never) as Promise<Record<string, unknown>>;
+    return { own, audit, request };
+  }
+  const file = { uri: "skill://a/k/SKILL.md" };
+
+  describe.skipIf(!(await skillsSdkAvailable()))("skills", () => {
+    it.each(["deny", "forward"] as const)("%s: refused, and the gateway's own handlers are not asked", async (mode) => {
+      for (const [ask, method] of [["skills/get", "skills/get"], ["skills/list", "resources/read"], ["resources/read", "resources/read"]] as const) {
+        const { own, audit, request } = await skillRig(mode, ask);
+        await expect(request(method, file), `${ask} for ${method}`).rejects.toMatchObject({ code: -32003 });
+        expect(own, ask).toEqual([]);
+        expect(audit.at(-1), ask).toMatchObject({ kind: "skill", server: "a", outcome: "denied" });
+      }
+      const list = await skillRig(mode, "skills/list");
+      expect((await list.request("skills/list", {})).skills).toEqual([]); // a server whose list fails is left out
+      expect(list.own).toEqual([]);
+    });
+
+    it("deny: skills of a server that asks nothing are served, with and without caller meta", async () => {
+      const { request } = await skillRig("deny", "none");
+      for (const extra of [{}, { _meta: { principal: "ann" } }]) {
+        expect((await request("skills/list", extra)).skills).toHaveLength(1);
+        expect((await request("skills/get", { ...file, ...extra })).skill).toMatchObject(file);
+        expect((await request("resources/read", { ...file, ...extra })).contents).toMatchObject([{ text }]);
+      }
+    });
+
+    it("answer: the gateway's own handlers answer it, as before", async () => {
+      const { own, request } = await skillRig(undefined, "resources/read");
+      expect((await request("resources/read", file)).contents).toMatchObject([{ text }]);
+      expect(own).toHaveLength(1);
+    });
+  });
+
+  it.each([["deny", 0], ["forward", 0], ["answer", 1]] as const)("%s: the event type listing behind a passed-through events request", async (mode, asked) => {
+    const { own, request } = await skillRig(mode, "events/list");
+    expect(await request("events/poll", { name: "x" })).toMatchObject({ polled: true }); // the listing only adds header facts
+    expect(own).toHaveLength(asked);
+  });
+});
+
+describe("an upstream call made by a gateway-local tool, answered with a request for input", () => {
+  it.each([["deny", 0], ["forward", 0], ["answer", 1]] as const)("%s", async (interactions, answered) => {
+    const up = new MockMCPServer(
+      { tools: [{ name: "ask", handler: async (_a: unknown, { elicit }: { elicit: (r: object) => Promise<{ action: string }> }) => ({ content: [{ type: "text", text: (await elicit({ message: "ok?", requestedSchema: { type: "object", properties: {} } })).action }] }) }] } as never,
+      { era: "modern" },
+    );
+    const own: unknown[] = [];
+    const client = new MCPClient({ servers: { a: { transport: up.transport as never } }, versions: ["2026-07-28"], handlers: { elicitation: async (r: unknown) => (own.push(r), { action: "accept", content: {} }) } as never });
+    await client.connect();
+    const gateway = createGateway(client, {
+      interactions,
+      localTools: { list: () => [{ name: "run", inputSchema: { type: "object" } }] as never, call: (_n, _a, ctx) => ctx.callTool("a", "ask", {}) },
+    });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await gateway.connect(st);
+    const consumer = new Client({ name: "c", version: "1" });
+    await consumer.connect(ct);
+    closers.push(async () => { await consumer.close(); await gateway.close(); await client.close(); await up.close(); });
+    const call = consumer.callTool({ name: "run", arguments: {} });
+    if (answered) expect((await call).content).toEqual([{ type: "text", text: "accept" }]);
+    else await expect(call).rejects.toThrow(/answered with a request for input/);
+    expect(own).toHaveLength(answered);
   });
 });
