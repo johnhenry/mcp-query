@@ -1,6 +1,6 @@
 // EXPERIMENTAL, MAY CHANGE. Test fixtures for the files extension (`io.modelcontextprotocol/files`):
 // a local HTTP sink/source standing in for object storage, and the spec the MockMCPServer uses to
-// issue `upload_required`. The sink itself is Node-only (it loads node:http when started); importing this module is browser-safe.
+// issue upload requests. The sink itself is Node-only (it loads node:http when started); importing this module is browser-safe.
 
 import type { IncomingMessage, Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -94,16 +94,20 @@ export interface MockReceivedFile {
 
 /** `MockSpec.files`: turns the mock into a files-extension server. */
 export interface MockFilesSpec {
-  /** Advertise `upload` and issue `upload_required` for files sent without data. Default true. */
+  /** Advertise `upload` and issue an upload request for files sent without data. Default true. */
   upload?: boolean;
   /** Advertised `maxInlineBytes`. Default 0 (inline refused). */
   maxInlineBytes?: number;
-  /** Where out-of-band uploads go. Required to issue `upload_required` unless `target` is given. */
+  /** Where out-of-band uploads go. Required to issue an upload request unless `target` is given. */
   sink?: MockUploadSink;
   /** Build each upload target (default: a `PUT` to `<sink>/u/<fileId>` with `credentials: "omit"`). */
   target?: (fileId: string, file: FileInput) => UploadTarget;
   /** `expiresAt` for the default targets, as ms from now. Default 60000. */
   expiresInMs?: number;
-  /** Issue a second `upload_required` on the retry (to test the client refuses it). */
+  /** Members merged over every first upload request, to test malformed ones (`{ requestState: undefined }`, `{ inputRequests: {} }`). */
+  uploadRequest?: Record<string, unknown>;
+  /** Issue a second upload request on the retry (to test the client refuses it). */
+  repeatUploadRequest?: boolean;
+  /** @deprecated Use `repeatUploadRequest`. */
   repeatUploadRequired?: boolean;
 }

@@ -1,8 +1,7 @@
 // EXPERIMENTAL files extension at the gate (owner decision: uploads bypass the gate, so the gate denies them
 // unless every upload host is allowlisted; download URLs follow an allowlist; x-mcp-file arguments are limited).
-// Runs on SDK 2.0.0 and newer: an `upload_required` result is re-injected where the SDK cannot decode it.
+// Runs on SDK 2.0.0 and newer.
 import { afterEach, describe, expect, it } from "vitest";
-import { SdkError, SdkErrorCode } from "@modelcontextprotocol/client";
 import { MCPClient, type CallAuditEntry, type Operation } from "@johnhenry/mcp-query";
 import { MockMCPServer, MockUploadSink } from "@johnhenry/mcp-query/testing";
 import { createGateClient, filesGuard, hostAllowed, validateGateConfig, type GateFilesPolicy } from "../src/index.browser.js";
@@ -39,16 +38,6 @@ async function guarded(policy: GateFilesPolicy | undefined, opts: { tools?: unkn
   });
   closers.push(() => client.close(), () => mock.close(), () => sink.close());
   await client.connect();
-  const sdk = (client as unknown as { conns: Map<string, { sdk: { callTool: (...a: unknown[]) => Promise<unknown> } }> }).conns.get("up")!.sdk;
-  const real = sdk.callTool.bind(sdk);
-  sdk.callTool = async (...a: unknown[]) => {
-    try {
-      return await real(...a);
-    } catch (e) {
-      if (e instanceof SdkError && e.code === SdkErrorCode.UnsupportedResultType) return mock.uploadRequests.at(-1);
-      throw e;
-    }
-  };
   return { client, mock, sink, audit };
 }
 
@@ -90,7 +79,7 @@ describe("gate: uploads are denied unless the host is allowlisted", () => {
   });
 });
 
-describe("gate: an upload_required round that reaches the gate unhandled", () => {
+describe("gate: an upload_required round (the shape the draft dropped) that reaches the gate unhandled", () => {
   async function leak(policy: GateFilesPolicy | undefined, uploads: unknown[]) {
     const mock = new MockMCPServer({ tools: [{ name: "save", inputSchema: SCHEMA }] }, { era: "modern" });
     const audit: CallAuditEntry[] = [];

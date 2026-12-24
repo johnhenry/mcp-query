@@ -135,7 +135,7 @@ export function filesGuard(policy: GateFilesPolicy | undefined): RequestIntercep
       }
       throw new Error(
         `${round.label} refused: its hosts (${hosts.join(", ")}) are allowlisted, but the gate does not relay upload rounds to consumers` +
-          (round.legacy ? "; set experimental.files.upload to let the gate's own client perform them" : ""),
+          (round.legacy ? "" : "; set experimental.files.upload to let the gate's own client perform them"),
       );
     }
 

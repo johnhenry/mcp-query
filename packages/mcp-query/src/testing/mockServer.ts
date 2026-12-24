@@ -138,7 +138,7 @@ export interface MockSpec {
   events?: MockEventsSpec;
   /**
    * EXPERIMENTAL files extension (io.modelcontextprotocol/files): advertises it and, for a tool whose input
-   * schema marks a param `x-mcp-file`, serves the inline and out-of-band (`upload_required`) flows against
+   * schema marks a param `x-mcp-file`, serves the inline and out-of-band flows against
    * `files.sink`. Modern era only.
    */
   files?: MockFilesSpec;
@@ -198,7 +198,7 @@ export class MockMCPServer {
   /** The `_meta` (minus protocol envelope keys) seen on skills traffic: `{ method, meta }` per request. */
   skillMetaLog: Array<{ method: string; meta: Record<string, unknown> | undefined }> = [];
 
-  /** Files extension: every `upload_required` result this mock issued, in order (wire shape). */
+  /** Files extension: every upload request this mock issued, in order (wire shape). */
   uploadRequests: Array<Record<string, unknown>> = [];
   /** Files extension: the `requestState` values seen on retries. */
   fileRetries: string[] = [];
@@ -455,7 +455,7 @@ export class MockMCPServer {
 
   /**
    * Files extension: validate the file params of a call, and either answer early (an error result, or an
-   * `upload_required` round) or hand the received files to the tool handler.
+   * upload request) or hand the received files to the tool handler.
    */
   private filesRound(tool: MockTool, args: Record<string, unknown>, ctx: ServerContext): { result?: Record<string, unknown>; files?: Record<string, MockReceivedFile> } {
     const f = this.spec.files!;
@@ -502,15 +502,15 @@ export class MockMCPServer {
             },
       );
       this.fileRounds.set(token, { ids: pending.map((p) => p.id), args: JSON.stringify(args) });
-      const result = { resultType: "upload_required", content: [], uploads, requestState: token };
+      const result = { resultType: "input_required", requestState: token, _meta: { [FILES_EXT]: { uploads } }, ...(f.uploadRequest ?? {}) };
       this.uploadRequests.push(result);
       return { result };
     }
     this.fileRetries.push(state);
     const round = this.fileRounds.get(state)!;
     if (round.args !== JSON.stringify(args)) return err("arguments changed since the upload request");
-    if (f.repeatUploadRequired) {
-      const result = { resultType: "upload_required", content: [], uploads: [], requestState: `${state}-again` };
+    if (f.repeatUploadRequest || f.repeatUploadRequired) {
+      const result = { resultType: "input_required", requestState: `${state}-again`, _meta: { [FILES_EXT]: { uploads: [] } } };
       this.uploadRequests.push(result);
       this.fileRounds.set(`${state}-again`, round);
       return { result };

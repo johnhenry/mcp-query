@@ -1,9 +1,9 @@
 // EXPERIMENTAL, MAY CHANGE. File uploads and downloads over MCP (`io.modelcontextprotocol/files`).
 //
-// The extension is Experimental upstream: it is not part of the MCP specification, has not been
-// proposed as a SEP, and the draft changes under us. Everything in this file follows the draft
+// The extension is Experimental upstream: it is not part of the MCP specification (SEP-3635 proposes
+// it, open and in draft), and the draft changes under us. Everything in this file follows the draft
 // at https://github.com/modelcontextprotocol/experimental-ext-file-uploads
-// (specification/draft/file-uploads.md, commit 8a859b8f268926fe4beb84d78565e7cc6f9fa617) and the
+// (specification/draft/file-uploads.md, commit de5d3fb0e82cbc6ed3c5f2644704f6d81897106b) and the
 // announcement post https://blog.modelcontextprotocol.io/posts/exploring-file-uploads-and-downloads-in-mcp/ .
 // Nothing here runs unless the client opts in with `experimental: { files: ... }`.
 //
@@ -77,17 +77,48 @@ export interface DownloadTarget {
   _meta?: Record<string, unknown>;
 }
 
-/** The `upload_required` result as the SDK hands it back (an extension result type). */
-export interface UploadRequiredShape {
-  resultType: "upload_required";
-  uploads?: unknown;
+/**
+ * An upload request: a core `input_required` result with the targets under
+ * `_meta["io.modelcontextprotocol/files"].uploads`, a `requestState` and no `inputRequests`. The members are
+ * unvalidated here (`unknown`): the client checks them before it uploads anything.
+ */
+export interface UploadRequestShape {
+  resultType: "input_required";
   requestState?: unknown;
+  inputRequests?: unknown;
+  _meta: Record<string, unknown>;
   [key: string]: unknown;
 }
 
-/** True for an interim `upload_required` result: never cache one, never show it to a model. */
-export function isUploadRequiredResult(value: unknown): value is UploadRequiredShape {
-  return typeof value === "object" && value !== null && (value as { resultType?: unknown }).resultType === "upload_required";
+/** @deprecated Renamed to {@link UploadRequestShape}, whose shape follows the current draft. Removed in a later release. */
+export type UploadRequiredShape = UploadRequestShape;
+
+/** The raw `uploads` member of an upload request (unvalidated); undefined when absent or `null`. */
+function uploadsOf(value: unknown): unknown {
+  if (typeof value !== "object" || value === null || (value as { resultType?: unknown }).resultType !== "input_required") return undefined;
+  const ext = (value as { _meta?: Record<string, unknown> | null })._meta?.[FILES_EXT];
+  return (ext as { uploads?: unknown } | null | undefined)?.uploads ?? undefined;
+}
+
+/**
+ * True for an upload request (see {@link UploadRequestShape}): never cache one, never show it to a model. An
+ * `uploads` member that is present but malformed still counts, so the client refuses it instead of treating the
+ * result as an ordinary `input_required` round.
+ */
+export function isUploadRequest(value: unknown): value is UploadRequestShape {
+  return uploadsOf(value) !== undefined;
+}
+
+/**
+ * @deprecated Use {@link isUploadRequest}. Kept for one release so imports do not break. It recognises the current
+ * draft's upload request, not the `resultType: "upload_required"` the draft removed on 2026-12-14.
+ */
+export const isUploadRequiredResult = isUploadRequest;
+
+/** The raw upload target list of an upload request (entries unvalidated), or undefined if it is not a list. */
+export function uploadTargetsOf(request: UploadRequestShape): unknown[] | undefined {
+  const uploads = uploadsOf(request);
+  return Array.isArray(uploads) ? uploads : undefined;
 }
 
 /** What a caller may pass for a file parameter. A `File` is a `Blob`. A bare string is UTF-8 text. */
@@ -96,10 +127,8 @@ export type FileValue = Blob | { name?: string; mimeType?: string; data: Blob | 
 /** Options for the experimental files support (`MCPClientConfig.experimental.files`). */
 export interface ExperimentalFilesOptions {
   /**
-   * Declare `upload` (the out-of-band flow). Default false: on the 2026-07-28 wire the SDK this
-   * package is tested against (2.0.0) rejects `resultType: "upload_required"` before mcp-query sees
-   * it, so declaring `upload` there would invite a round it cannot complete. See
-   * docs/files-extension.md. Inline transfer needs no `upload`.
+   * Declare `upload` (the out-of-band flow): the client sends file bytes straight to URLs the server names.
+   * Default false, so that is a choice you make. See docs/files-extension.md. Inline transfer needs no `upload`.
    */
   upload?: boolean;
   /** Declare `download` (the client accepts download targets). Default true. */
