@@ -16,6 +16,7 @@ import { cardProtocolVersions, type CardPreflightOptions } from "../discovery/pr
 import type { MCPCache } from "./cache.js";
 import { clientCapabilities, installHandlers } from "./handlers.js";
 import { instrumentTransport, type TrafficEvent } from "./instrument.js";
+import { carryUploadRequests, withoutUploadRequest } from "./uploadRequests.js";
 import { listKeyFor } from "./keys.js";
 import { ListenManager } from "./listen.js";
 import type { SessionStore } from "./sessionStore.js";
@@ -116,6 +117,8 @@ export interface ConnectionDeps {
   clientInfo?: ClientInfo;
   /** Extra `capabilities.extensions` entries to advertise (see `MCPClientConfig.extensions`). */
   extensions?: Record<string, object>;
+  /** EXPERIMENTAL (`experimental.files`): hand upload requests of the files extension to the client (see uploadRequests.ts). */
+  carryUploadRequests?: boolean;
   /** Loads the SDK's Events runtime for push delivery (see `MCPClientConfig.eventsSdk`). Absent: the SDK client is built without it. */
   eventsSdk?: EventsSdkLoader;
   /** Client-wide negotiation default (per-connection config wins). */
@@ -343,7 +346,8 @@ export class ServerConnection {
   private makeTransport(ctx?: TransportContext): Transport {
     const t = this.cfg.transport(ctx);
     this.rawTransport = t; // the instrumented wrapper doesn't forward `sessionId`
-    return this.deps.onMessage ? instrumentTransport(t, (ev) => this.deps.onMessage!(this.name, ev)) : t;
+    const tapped = this.deps.onMessage ? instrumentTransport(t, (ev) => this.deps.onMessage!(this.name, ev)) : t;
+    return this.deps.carryUploadRequests ? carryUploadRequests(tapped) : tapped;
   }
 
   /**
@@ -551,7 +555,7 @@ export class ServerConnection {
     // Tasks extension (SEP-2663): unsolicited task snapshots. Custom method —
     // registered with an explicit schema; params ARE a DetailedTask.
     this.client.setNotificationHandler("notifications/tasks", { params: TaskNotificationParamsSchema }, (params) => {
-      this.cache.write({ kind: "task", server: this.name, taskId: params.taskId }, params, {
+      this.cache.write({ kind: "task", server: this.name, taskId: params.taskId }, this.deps.carryUploadRequests ? withoutUploadRequest(params) : params, {
         tags: [serverTag(this.name)],
       });
     });

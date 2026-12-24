@@ -43,14 +43,15 @@ import {
   clientFilesSettings,
   FILES_EXT,
   FileTargetError,
-  isUploadRequiredResult,
   resolveFilesOptions,
+  uploadTargetsOf,
   type AuditFiles,
   type DownloadTarget,
   type ExperimentalFilesOptions,
-  type UploadRequiredShape,
+  type UploadRequestShape,
   type UploadTarget,
 } from "./filesExt.js";
+import { uploadRequestOf, withoutUploadRequest } from "./uploadRequests.js";
 import {
   downloadFile,
   FilesUsageError,
@@ -143,7 +144,7 @@ export interface MCPClientConfig {
    * EXPERIMENTAL, MAY CHANGE. Opt-in switches for extensions that are still drafts upstream. Nothing here is
    * on by default, and leaving it out changes nothing.
    *
-   * `files`: the file uploads/downloads extension (`io.modelcontextprotocol/files`, no SEP, no SDK support).
+   * `files`: the file uploads/downloads extension (`io.modelcontextprotocol/files`, a draft with an open SEP and no SDK support).
    * `true` = defaults (declares `download`, inline transfer only). See `ExperimentalFilesOptions` and
    * docs/files-extension.md.
    */
@@ -527,6 +528,7 @@ export class MCPClient {
       handlers,
       clientInfo: this.clientInfo,
       extensions: this.extensions,
+      carryUploadRequests: this.files !== undefined,
       eventsSdk: this.eventsSdk,
       defaultVersionNegotiation: this.versionNegotiation,
       defaultVersions: this.versions,
@@ -815,9 +817,9 @@ export class MCPClient {
     const meta = this.withMeta(conn, opts.context);
     const rollback = opts.optimistic ? this.cache.patch(opts.optimistic(args)) : undefined;
     try {
-      const sdkCall = (extra: Record<string, unknown> = {}) =>
+      const sdkCall = (mrtr: ReturnType<typeof mrtrParams> = mrtrParams(opts.interaction)) =>
         conn.sdk.callTool(
-          { name: def.name, arguments: prepared ? wireArgs(args, prepared) : args, ...(meta ? { _meta: meta } : {}), ...mrtrParams(opts.interaction), ...extra } as never,
+          { name: def.name, arguments: prepared ? wireArgs(args, prepared) : args, ...(meta ? { _meta: meta } : {}), ...mrtr } as never,
           {
             ...(opts.interaction ? { allowInputRequired: true } : {}),
             signal: opts.signal,
@@ -830,13 +832,15 @@ export class MCPClient {
           },
         );
       let result = (await sdkCall()) as unknown as R & { isError?: boolean };
-      // EXPERIMENTAL files extension: an `upload_required` round is performed (each upload a separate, audited
-      // step through the chain) and the call retried with the unchanged `requestState`.
-      if (this.files && isUploadRequiredResult(result)) {
-        const requestState = await this.runUploadRound(server, result, prepared, opts);
+      // EXPERIMENTAL files extension: an upload request is performed (each upload a separate, audited step through
+      // the chain) and the call retried with the unchanged `requestState`. The retry repeats no earlier
+      // `inputResponses`: the server carries what it still needs in `requestState`.
+      const uploadRequest = this.files ? uploadRequestOf(result) : undefined;
+      if (uploadRequest) {
+        const requestState = await this.runUploadRound(server, uploadRequest, prepared, opts);
         result = (await sdkCall({ requestState })) as unknown as R & { isError?: boolean };
-        if (isUploadRequiredResult(result)) {
-          throw new MCPError("protocol", "the server returned a second upload_required in one logical call; refusing to upload again (experimental files extension)", server);
+        if (uploadRequestOf(result)) {
+          throw new MCPError("protocol", "the server returned a second upload request in one logical call; refusing to upload again (experimental files extension)", server, undefined, { files: "second-upload-request" });
         }
       }
 
@@ -863,7 +867,7 @@ export class MCPClient {
       return result;
     } catch (err) {
       rollback?.();
-      throw this.filesError(err, server) ?? this.toError(err, server, "protocol");
+      throw this.toError(err, server, "protocol");
     }
   }
 
@@ -880,38 +884,37 @@ export class MCPClient {
   }
 
   /**
-   * Map a failure of the files flow to an MCPError. On the 2026-07-28 wire, SDK 2.0.0 rejects an
-   * `upload_required` result before mcp-query sees it (its codec only knows `complete` and `input_required`),
-   * so the out-of-band flow cannot complete there. Say so, instead of a bare "unsupported result type".
+   * An upload request outside `callTool`, the only call that can carry files (a `queryTool` result, a synchronous
+   * `callToolTask` answer or a finished task's result): refuse it, never cache or return it.
    */
-  private filesError(err: unknown, server: string): MCPError | undefined {
-    if (!this.files) return undefined;
-    if (err instanceof MCPError && (err.data as { files?: unknown } | undefined)?.files) return err;
-    if (err instanceof SdkError && err.code === SdkErrorCode.UnsupportedResultType && (err.data as { resultType?: unknown } | undefined)?.resultType === "upload_required") {
-      return new MCPError(
-        "protocol",
-        "the server asked for an out-of-band upload (resultType upload_required) but the installed @modelcontextprotocol/client cannot decode that result type; the experimental files upload flow is unavailable on this SDK. Send the file inline (within the server's maxInlineBytes) instead.",
-        server,
-        undefined,
-        { files: "upload_required-unsupported-by-sdk" },
-      );
+  private refuseUploadRequest(result: unknown, server: string): void {
+    if (this.files && uploadRequestOf(result)) {
+      throw new MCPError("protocol", "the server asked for a file upload, which only callTool can perform (experimental files extension)", server, undefined, { files: "upload-not-supported-here" });
     }
-    return undefined;
   }
 
-  /** Perform every upload an `upload_required` result asks for; returns the `requestState` to echo. */
-  private async runUploadRound(server: string, result: UploadRequiredShape, prepared: PreparedFiles | undefined, opts: { signal?: AbortSignal; context?: CallContext }): Promise<string> {
+  /** Perform every upload an upload request asks for; returns the `requestState` to echo. */
+  private async runUploadRound(server: string, request: UploadRequestShape, prepared: PreparedFiles | undefined, opts: { signal?: AbortSignal; context?: CallContext }): Promise<string> {
     const o = this.files!;
     const fail = (message: string, reason: string, code?: number): never => {
       throw new MCPError("protocol", message, server, code, { files: reason });
     };
-    if (typeof result.requestState !== "string" || result.requestState === "") fail("upload_required carried no string requestState; not uploading", "bad-requestState");
-    if (!Array.isArray(result.uploads)) return fail("upload_required carried no uploads array; not uploading", "bad-uploads");
+    if (!o.upload) fail("the server asked for an out-of-band upload, which is not enabled (experimental.files.upload); not uploading", "upload-not-enabled");
+    const requestState = request.requestState;
+    if (typeof requestState !== "string" || requestState === "") return fail("the upload request carried no string requestState; not uploading", "bad-requestState");
+    // The draft lets a client read `null` as absent; anything else, an empty object included, fails the call.
+    if (request.inputRequests !== undefined && request.inputRequests !== null) fail("the upload request also carried inputRequests; not uploading", "unexpected-inputRequests");
+    const uploads = uploadTargetsOf(request);
+    if (!uploads) return fail("the upload request carried no list of upload targets; not uploading", "bad-uploads");
     const wanted = (prepared?.files ?? []).filter((f) => f.input.size > 0 && f.inlineData === undefined);
-    const targets = result.uploads as UploadTarget[];
+    const targets = uploads as UploadTarget[];
     const ids = targets.map((t) => (t as { fileId?: unknown } | null)?.fileId);
     if (ids.length !== wanted.length || new Set(ids).size !== ids.length || !wanted.every((f) => ids.includes(f.input.id))) {
-      fail("upload_required did not list exactly the files that were sent without data; not uploading", "mismatched-uploads");
+      fail("the upload request did not list exactly the files that were sent without data; not uploading", "mismatched-uploads");
+    }
+    // A hand-built FileInput without `data` is metadata only: there is nothing to upload.
+    if (wanted.some((f) => f.bytes.byteLength !== f.input.size)) {
+      fail("the server asked for the bytes of a file that was given as metadata only; pass a Blob, a File or { name, mimeType, data }. Not uploading", "no-bytes");
     }
     // Vet every target BEFORE any bytes leave: one bad target stops the whole round.
     const vetted = [];
@@ -947,7 +950,7 @@ export class MCPClient {
         throw new MCPError(opts.signal?.aborted ? "cancelled" : kind, err instanceof Error ? err.message : String(err), server, code, { files: "upload-failed" });
       });
     }
-    return result.requestState as string;
+    return requestState;
   }
 
   /**
@@ -1303,7 +1306,7 @@ export class MCPClient {
   /** Write a task snapshot: terminal snapshots stay fresh for the retention ttlMs, live ones for a poll beat. */
   private writeTaskSnapshot(server: string, task: Task | DetailedTask, context?: CallContext): void {
     const terminal = TERMINAL_STATUSES.includes(task.status);
-    this.cache.write(this.taskKey(server, task.taskId, context), task, {
+    this.cache.write(this.taskKey(server, task.taskId, context), this.files ? withoutUploadRequest(task) : task, {
       tags: [serverTag(server)],
       staleTime: terminal ? (task.ttlMs ?? undefined) : (task.pollIntervalMs ?? this.taskPollMs),
     });
@@ -1351,6 +1354,7 @@ export class MCPClient {
       { signal: opts.signal, ...this.defaultRequestOptions, ...(opts.requestOptions ?? {}), ...routingOptions(def.inputSchema, args) },
     );
 
+    this.refuseUploadRequest(res, server);
     if (!isTaskShaped(res)) {
       // Server chose synchronous execution — spec says clients MUST handle either.
       const syntheticId = `sync-${++this.syncTaskSeq}`;
@@ -1386,7 +1390,12 @@ export class MCPClient {
       if (settled) return true;
       if (task.status === "completed") {
         settled = true;
-        resolveResult((task.result ?? {}) as R);
+        try {
+          this.refuseUploadRequest(task.result, server);
+          resolveResult((task.result ?? {}) as R);
+        } catch (err) {
+          rejectResult(err);
+        }
       } else if (task.status === "failed") {
         settled = true;
         const e = task.error as { message?: string; code?: number; data?: unknown } | undefined;
@@ -1498,6 +1507,7 @@ export class MCPClient {
     await this.assertTasksCallable(conn);
     const task = await conn.sdk.request({ method: "tasks/get", params: { taskId } }, GetTaskResultSchema);
     this.writeTaskSnapshot(server, task, context);
+    this.refuseUploadRequest(task.result, server);
     return task;
   }
 
@@ -1528,6 +1538,7 @@ export class MCPClient {
     for (;;) {
       const task = await conn.sdk.request({ method: "tasks/get", params: { taskId } }, GetTaskResultSchema);
       this.writeTaskSnapshot(server, task);
+      this.refuseUploadRequest(task.result, server);
       if (task.status === "completed") return (task.result ?? {}) as R;
       if (task.status === "failed") {
         const e = task.error as { message?: string; code?: number; data?: unknown } | undefined;
@@ -1618,6 +1629,7 @@ export class MCPClient {
             ...this.defaultRequestOptions, ...(opts.requestOptions ?? {}),
           }),
         )) as R;
+        this.refuseUploadRequest(result, server);
         const extra = typeof opts.providesTags === "function" ? opts.providesTags(result) : opts.providesTags ?? [];
         const tags = [serverTag(server), ...extra];
         const scope = cacheScope(result);

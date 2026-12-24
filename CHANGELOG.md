@@ -36,6 +36,7 @@ A real version/date wasn't invented for this section — packages in this
 monorepo version independently and a root-level version number would be
 fictional; see each package's own CHANGELOG (where one exists) for its actual
 released version history.
+- **Breaking, experimental files extension only.** `@johnhenry/mcp-query`: an upload request is recognised in the current draft's shape (`input_required` with targets under `_meta`), not as `upload_required`, and the out-of-band upload now completes on SDK 2.0.0 and newer. `isUploadRequiredResult` stays for one release as a deprecated alias of `isUploadRequest`. [Issue #84](https://github.com/johnhenry/mcp-query/issues/84)
 
 ### Added
 

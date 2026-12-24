@@ -12,6 +12,7 @@ import {
   hostMatches,
   isLoopbackHost,
   isNonGlobalAddress,
+  isUploadRequest,
   isUploadRequiredResult,
   resolveFilesOptions,
 } from "../src/core/filesExt.js";
@@ -55,9 +56,19 @@ describe("files: schema and accept", () => {
     expect(serverFilesCaps(undefined).advertised).toBe(false);
     expect(serverFilesCaps({ upload: {}, maxInlineBytes: 9 })).toEqual({ advertised: true, upload: true, maxInlineBytes: 9 });
     expect(serverFilesCaps({})).toEqual({ advertised: true, upload: false, maxInlineBytes: 0 });
-    expect(isUploadRequiredResult({ resultType: "upload_required" })).toBe(true);
-    expect(isUploadRequiredResult({ resultType: "complete" })).toBe(false);
-    expect(isUploadRequiredResult(null)).toBe(false);
+  });
+  it("recognises an upload request by _meta uploads on input_required, and keeps the old export name as an alias", () => {
+    const up = (uploads: unknown, resultType = "input_required") => ({ resultType, requestState: "s", _meta: { [FILES_EXT]: { uploads } } });
+    expect(isUploadRequest(up([{ fileId: "a" }]))).toBe(true);
+    expect(isUploadRequest(up("malformed"))).toBe(true); // refused by the client, not mistaken for an ordinary round
+    expect(isUploadRequest(up(null))).toBe(false);
+    expect(isUploadRequest(up([], "complete"))).toBe(false);
+    expect(isUploadRequest({ resultType: "input_required", inputRequests: {} })).toBe(false);
+    expect(isUploadRequest({ resultType: "input_required", _meta: null })).toBe(false);
+    expect(isUploadRequest(null)).toBe(false);
+    // The shape the draft dropped on 2026-12-14 is no longer recognised.
+    expect(isUploadRequest({ resultType: "upload_required", uploads: [], requestState: "s" })).toBe(false);
+    expect(isUploadRequiredResult).toBe(isUploadRequest);
   });
 });
 
