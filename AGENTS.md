@@ -78,8 +78,8 @@ typecheck + build for each app in `apps/` (`inspector`, `console`,
 `switchboard`). Match that order locally before pushing.
 
 **SDK versions.** The lockfile pins the latest `@modelcontextprotocol/{client,server,core}`
-2.x (currently 2.4.0), so `npm ci`, local runs and the `build-test` job exercise the
-SDK-gated tests (skills, modern-era tasks, DPoP) and they count toward coverage. The
+2.x (currently 2.6.0), so `npm ci`, local runs and the `build-test` job exercise the
+SDK-gated tests (skills, modern-era tasks, DPoP, events push) and they count toward coverage. The
 published packages' ranges stay `^2.0.0`. The `sdk-matrix` job re-installs the floor
 (`2.0.0`) and the newest `^2` over that tree and type-checks + tests every published
 package (`mcp-query`, `mcp-gate`, `mcp-query-ui`, `mcp-query-tanstack`, `mcp-contract`,

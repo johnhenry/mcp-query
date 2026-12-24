@@ -491,7 +491,7 @@ log · manual (human-as-model) sampling · OAuth-debug recorder · `mcp-query-in
 per-request timeouts · Skills over MCP (`listSkills` / `getSkill` / `readSkillFile` / `readSkillDirectory`,
 SDK-verified, cached (L1 + shared `cacheStore`), `_meta` forwarded, opt-in broker approval, `useSkills` /
 `useSkill`, TanStack `mcpqSkills*QueryOptions`; needs SDK >= 2.4.0, see [docs/api.md](./docs/api.md#skills-over-mcp-iomodelcontextprotocolskills-sep-2640)).
-Events extension, Beta, poll delivery (`listEvents` / `events(...)` with cursor resume, `nextPollMs`, `eventId` dedupe, explicit `truncated` gaps, `useEventTypes` / `useEvents`, webhook receiver verifier in `/server`; runs on SDK 2.0.0, see [docs/api.md](./docs/api.md#events-iomodelcontextprotocolevents-sep-3415)).
+Events extension, Beta, poll delivery and opt-in push (`mode: "stream"` with `eventsSdk`, SDK >= 2.6.0) (`listEvents` / `events(...)` with cursor resume, `nextPollMs`, `eventId` dedupe, explicit `truncated` gaps, `useEventTypes` / `useEvents`, webhook receiver verifier in `/server`; runs on SDK 2.0.0, see [docs/api.md](./docs/api.md#events-iomodelcontextprotocolevents-sep-3415)).
 Full vitest suite green — run `npm test` for the current count.
 
 ## File map

@@ -23,6 +23,7 @@ import { capsTag, serverTag } from "./tags.js";
 import { SKILLS_EXT } from "./skillsExt.js";
 import { TASKS_EXT, TaskNotificationParamsSchema } from "./tasksExt.js";
 import { EVENTS_EXT, EVENTS_LIST_CHANGED, EventsListChangedParamsSchema } from "./eventsExt.js";
+import type { EventsSdk, EventsSdkLoader, SdkEventsExtension } from "./eventsSdk.js";
 import type {
   ClientInfo,
   HostHandlers,
@@ -115,6 +116,8 @@ export interface ConnectionDeps {
   clientInfo?: ClientInfo;
   /** Extra `capabilities.extensions` entries to advertise (see `MCPClientConfig.extensions`). */
   extensions?: Record<string, object>;
+  /** Loads the SDK's Events runtime for push delivery (see `MCPClientConfig.eventsSdk`). Absent: the SDK client is built without it. */
+  eventsSdk?: EventsSdkLoader;
   /** Client-wide negotiation default (per-connection config wins). */
   defaultVersionNegotiation?: VersionNegotiationOptions;
   /** Client-wide `versions` default (per-connection config wins). */
@@ -165,6 +168,12 @@ export class ServerConnection {
   private idleTimer?: ReturnType<typeof setTimeout>;
   private readyPromise?: Promise<void>;
   private rawTransport?: Transport;
+  private eventsSdk?: EventsSdk;
+  /** Why the configured `eventsSdk` loader gave nothing usable; the connection itself is unaffected. */
+  eventsSdkError?: unknown;
+  /** The SDK Events extension installed on the current SDK client (only with `eventsSdk` configured). */
+  eventsExtension?: SdkEventsExtension;
+  private holds = 0;
 
   constructor(
     readonly name: string,
@@ -189,8 +198,12 @@ export class ServerConnection {
   /** Build an SDK client that advertises exactly the capabilities our handlers back. */
   private makeClient(): Client {
     const resolved = resolveNegotiation(this.negotiationConfig(), this.deps);
+    // One extension instance per SDK client (the SDK binds it in the constructor). The SDK declares the
+    // capability itself and refuses one that is also declared by hand, hence `declaredExtensions`.
+    this.eventsExtension = this.eventsSdk ? new this.eventsSdk.EventsClientExtension() : undefined;
     const client = new Client(this.deps.clientInfo ?? { name: "mcp-query", version: "0.1.0" }, {
-      capabilities: clientCapabilities(this.deps.handlers, this.deps.extensions),
+      capabilities: clientCapabilities(this.deps.handlers, this.declaredExtensions()),
+      ...((this.eventsExtension ? { extensions: [this.eventsExtension] } : {}) as object),
       versionNegotiation: resolved.versionNegotiation,
       ...(resolved.supportedProtocolVersions ? { supportedProtocolVersions: resolved.supportedProtocolVersions } : {}),
       inputRequired: this.cfg.inputRequired ?? this.deps.defaultInputRequired,
@@ -204,6 +217,31 @@ export class ServerConnection {
       if (this.state === "ready" || this.state === "degraded") this.scheduleReconnect();
     };
     return client;
+  }
+
+  /** `deps.extensions`, minus the events entry when the SDK extension declares it. */
+  private declaredExtensions(): Record<string, object> | undefined {
+    if (!this.eventsExtension || !this.deps.extensions) return this.deps.extensions;
+    const { [EVENTS_EXT]: _declaredByTheSdk, ...rest } = this.deps.extensions;
+    return rest;
+  }
+
+  /**
+   * `eventsSdk`: load the SDK's Events module once. Returns true if the client must be rebuilt with it.
+   * A failing loader never fails the connect: only push needs it, and a later connect tries again.
+   */
+  private async loadEventsSdk(): Promise<boolean> {
+    if (!this.deps.eventsSdk || this.eventsSdk) return false;
+    try {
+      const sdk = await this.deps.eventsSdk();
+      if (typeof sdk?.EventsClientExtension !== "function") throw new Error("the loaded module has no EventsClientExtension");
+      this.eventsSdk = sdk;
+      this.eventsSdkError = undefined;
+      return true;
+    } catch (err) {
+      this.eventsSdkError = err ?? new Error("the eventsSdk loader failed");
+      return false;
+    }
   }
 
   /** The config negotiation is derived from: `cfg`, with the card's versions seeded in when `cardPreflight` found some. */
@@ -267,6 +305,7 @@ export class ServerConnection {
   /** Idle eviction: close the transport (without `closing`) so the next use re-wakes it. */
   private async sleep(): Promise<void> {
     if (this.state !== "ready" && this.state !== "degraded") return;
+    if (this.holds > 0) return this.touch(); // something long-lived is open on it (an event stream)
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);
       this.idleTimer = undefined;
@@ -275,6 +314,18 @@ export class ServerConnection {
     await this.listen.stop();
     await this.client.close().catch(() => {});
     this.setState("idle");
+  }
+
+  /** Keep a lazy connection from idling out while something long-lived is open on it. Returns the release (idempotent). */
+  retain(): () => void {
+    this.holds++;
+    let held = true;
+    return () => {
+      if (!held) return;
+      held = false;
+      this.holds--;
+      this.touch();
+    };
   }
 
   private touch(): void {
@@ -340,6 +391,7 @@ export class ServerConnection {
    *     have one (`prior`), else probe/handshake per `versionNegotiation`.
    */
   private async establish(): Promise<void> {
+    if (await this.loadEventsSdk()) this.client = this.makeClient();
     const store = this.cfg.sessionStore;
     const saved = store ? await store.get() : undefined;
     this.resumed = false;

@@ -1,7 +1,7 @@
 // useEventTypes / useEvents — the Events extension (io.modelcontextprotocol/events, SEP-3415)
 // as reactive data. `useEventTypes` is backed by the same cache as `client.listEvents`: a
 // `notifications/events/list_changed` marks the listing stale and the hook re-fetches it.
-// `useEvents` owns one `client.events(...)` poll subscription for the life of the component
+// `useEvents` owns one `client.events(...)` subscription for the life of the component
 // (closed on unmount or when its inputs change) and renders its snapshot.
 // Needs a 2026-07-28 connection to a server that advertises the extension.
 
@@ -125,7 +125,7 @@ export interface UseEventsResult {
   gaps: readonly EventGap[];
   truncated: boolean;
   error?: MCPError;
-  /** True while a poll has succeeded and the subscription is running. */
+  /** True while a poll has succeeded (or the stream opened) and the subscription is running. */
   isLive: boolean;
   /** Poll now. */
   refresh: () => void;

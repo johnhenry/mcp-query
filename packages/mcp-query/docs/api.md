@@ -206,7 +206,7 @@ what it acts on, `op.method` the MCP method where needed.
 | `queryTool` | `query` | tool name |
 | `getPrompt` | `prompt` (`prompts/get`) | prompt name; `op.args` = its arguments |
 | `listSkills` / `getSkill` / `readSkillFile` / `readSkillDirectory` | `skill` (`skills/list`, `skills/get`, `skills/read`, `resources/directory/read`) | `skills` / skill URI / file ref or URI / directory URI |
-| `listEvents`, and every `events/poll` of a `client.events(...)` subscription | `event` (`events/list`, `events/poll`) | `events` / the event name; for a poll `op.args` = the subscription arguments and the result is the poll result (redact `events[].data`) |
+| `listEvents`, and every `events/poll` of a `client.events(...)` subscription; with `mode: "stream"`, opening the stream and every pushed event | `event` (`events/list`, `events/poll`; `events/stream`, `notifications/events/event`) | `events` / the event name; for the others `op.args` = the subscription arguments and the result is a poll result (redact `events[].data`) |
 | the catalogs behind `listTools` / `listResources` / `listResourceTemplates` / `listPrompts`, and `discover()` | `list` (`tools/list`, `resources/list`, `resources/templates/list`, `prompts/list`) | `tools` / `resources` / `resourceTemplates` / `prompts` |
 
 Not wrapped (they still bypass the chain): `complete`, `ping`, `setLogLevel`, resource
@@ -430,15 +430,15 @@ With TanStack Query, `@johnhenry/mcp-query-tanstack` has `mcpqSkillsQueryOptions
 
 Servers publish typed events (an incident was created, an email arrived) that a client subscribes to
 with arguments and consumes at its own pace, resuming from a cursor. The extension is **Beta** and
-needs protocol **2026-07-28 or later**. The official TypeScript SDK (through 2.4.0) has no Events
-runtime, so mcp-query drives mcp-query-defined schemas (`core/eventsExt.ts`) over the SDK client's
-raw `request()`, the way it drives tasks. It works from SDK 2.0.0 (the CI floor) up: `events/*` is outside
-the SDK's spec registry, so the SDK carries it on the 2026 wire (`eventsProbe.ts` checks this at
-runtime instead of comparing versions, and fails with an `MCPError` naming the reason if a future SDK
-era-gates it).
+needs protocol **2026-07-28 or later**. mcp-query drives mcp-query-defined schemas
+(`core/eventsExt.ts`) over the SDK client's raw `request()` for `events/list` and `events/poll`, the way
+it drives tasks, on every SDK version from 2.0.0 (the CI floor) up (`eventsProbe.ts` checks at runtime
+that the installed SDK carries `events/*` on the 2026 wire, and fails with an `MCPError` naming the
+reason if it does not).
 
-**Poll delivery only.** `events/list` and `events/poll` are implemented. `events/stream` (push) and
-`events/subscribe` (webhook) are specified but not driven here; see *Not yet here*.
+**Two delivery modes.** Polling is the default and needs nothing else. Push (`events/stream`) is
+opt-in and runs on the MCP SDK's own Events runtime; see [Push delivery](#push-delivery-mode-stream).
+`events/subscribe` (webhook) is specified but not driven here; see *Not yet here*.
 
 ```ts
 client.connection("ops")!.supports("events");      // server advertised io.modelcontextprotocol/events
@@ -490,8 +490,42 @@ sub.close();
   `op.args` are the subscription arguments, and the chain's result is the poll result). `onCall` audits
   each. `authorize()` sees `req.kind === "event"`: a policy that denies kinds it does not know denies
   events. `rateLimit` and `circuitBreaker` count every poll, so size them for the poll cadence.
+  Push adds `events/stream` (once per open) and `notifications/events/event` (once per pushed event), with
+  the same arguments and result shape, so a redactor written for polls works on both.
 - **Payloads are untrusted.** Event `data` comes from an external system and can carry prompt
   injection. Treat it like a tool result before it reaches a model.
+
+### Push delivery (`mode: "stream"`)
+
+```ts
+const client = new MCPClient({
+  servers: { ops: { transport, versions: ["2026-07-28", "2025-11-25"] } },
+  eventsSdk: () => import("@modelcontextprotocol/client/ext/events"), // SDK >= 2.6.0
+});
+const sub = client.events("ops", "incident.created", { severity: "P1" }, { mode: "stream", cursor: loadSavedCursor() });
+```
+
+The subscription object, snapshot, callbacks, cursor resume, dedupe, gaps and terminal errors are the
+same as for polling. What differs:
+
+- **Opt-in.** `eventsSdk` has no default. With it, every connection's SDK client is built with the SDK's
+  `EventsClientExtension` and declares `io.modelcontextprotocol/events` in its client capabilities;
+  without it nothing changes on the wire and `mode: "stream"` throws an `MCPError` that says what to pass.
+  If the loader fails (an SDK below 2.6.0 has no such subpath), connections and polling are unaffected and
+  a stream subscription ends in `status: "error"` naming the version it needs.
+- **No silent fallback.** The event type must list `push` in `delivery`; otherwise the subscription ends
+  with `Unsupported` (-32026). It does not switch to polling by itself.
+- **Reconnects.** The SDK keeps the stream alive (heartbeats, reopening one that ends or goes silent, from
+  the cursor); while it does, `status` stays `"live"`. When the connection itself is replaced, mcp-query
+  resubscribes from the last cursor. A type without replay (`cursor: null`) cannot resume: the snapshot gets
+  a gap with `cursor: null` instead of missing events silently.
+- **Cursor.** It advances once an event has passed the interceptor chain and been delivered, so an event
+  whose chain failed transiently is delivered again. Heartbeats do not update the snapshot's cursor.
+- **Lazy connections** stay up while a stream is open; `idleMs` counts from its close.
+- `maxEvents`, `pollFloorMs` and `fallbackPollMs` do not apply, and `context.meta` is not sent on
+  `events/stream` (the SDK's runtime takes no `_meta`; interceptors still see it).
+
+The SDK marks its Events API experimental: it may change in a minor SDK release.
 
 ```tsx
 import { useEventTypes, useEvents } from "@johnhenry/mcp-query/react";
@@ -502,7 +536,7 @@ const { events, status, gaps, truncated, cursor, error, refresh } =
 ```
 
 `useEvents` owns one subscription for the life of the component: it closes on unmount and when the
-server, name, arguments (compared structurally) or `skip` change; `cursor` is only the initial position.
+server, name, arguments (compared structurally), `mode` or `skip` change; `cursor` is only the initial position.
 
 **Webhook receiver helper.** Webhook delivery is server-to-server, so it does not belong in the browser
 client. `@johnhenry/mcp-query/server` has the receiver-side check for the spec's Standard Webhooks
@@ -520,16 +554,19 @@ const hook = await verifyEventWebhook({ secret, headers: req.headers, body: rawB
 It verifies and classifies; routing by `X-MCP-Subscription-Id`, `webhook-id` dedupe, answering a
 `verification` challenge, and the `events/subscribe` refresh loop are the receiver's job.
 
-**Not yet here:** `events/stream` (push; `mode: "stream"` rejects with an `MCPError`: the SDK's `request()`
-does not expose the in-flight request id that routes the stream's notifications) and `events/subscribe`
-/ `events/unsubscribe` (webhook); `Mcp-Name` / `Mcp-Param-*` routing headers on Streamable HTTP; client-side
-validation of arguments against the event's `inputSchema` (the server answers `InvalidParams`);
-mcp-gate policy for the `event` kind; the CLI verb; codegen of typed payloads; app tiles.
+**Routing headers.** On Streamable HTTP `events/poll` carries `Mcp-Param-*` for the arguments the event
+type's `inputSchema` marks with `x-mcp-header`, on every SDK. `Mcp-Name` (the event name) is the SDK
+transport's to send: 2.6.0 and newer do, 2.3 to 2.5 leave it out.
 
-Testing: `MockMCPServer({ events: { types: [{ name, delivery?, match?, replay? }], nextPollMs?, listChanged?, listPageSize? } })`
-serves `events/list` and `events/poll` from a controllable source, `server.events`: `emit(name, data, { eventId? })`,
+**Not yet here:** `events/subscribe` / `events/unsubscribe` (webhook); client-side
+validation of arguments against the event's `inputSchema` (the server answers `InvalidParams`);
+mcp-gate policy for the `event` kind; codegen of typed payloads; app tiles.
+
+Testing: `MockMCPServer({ events: { types: [{ name, delivery?, match?, replay? }], nextPollMs?, heartbeatMs?, listChanged?, listPageSize? } })`
+serves `events/list`, `events/poll` and, for types whose `delivery` lists `"push"`, `events/stream` from a controllable source, `server.events`: `emit(name, data, { eventId? })`,
 `truncate(keep?)` (older cursors then answer `truncated: true`), `fail(error, times?)`, `polls` (what each
-poll carried, including the client's declared extensions) and `listCalls`. `server.notifyEventsListChanged()`
+poll carried, including the client's declared extensions), `streams` (the same for `events/stream`, plus
+`open`), `endStreams()`, `terminate({ code, message })` and `listCalls`. `server.notifyEventsListChanged()`
 sends the list-change notification on 2025-era sessions only (the SDK's modern listen router carries a fixed
 set of change kinds), so modern-era tests deliver it through the client transport's `onmessage`.
 

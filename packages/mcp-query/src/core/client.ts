@@ -75,6 +75,7 @@ import {
 } from "./tasksExt.js";
 import { sdkSupportsModernTasks } from "./tasksProbe.js";
 import { paramHeadersFor, type RoutingInfo } from "./routingHeaders.js";
+import type { EventsSdkLoader } from "./eventsSdk.js";
 import { EventsController, type EventSubscription, type EventsOpts, type ListEventsOpts, type ServerEventType } from "./events.js";
 import {
   MCPError,
@@ -177,6 +178,14 @@ export interface MCPClientConfig {
    * resolves it.
    */
   skillsSdk?: SkillsSdkLoader;
+  /**
+   * Opt-in (default OFF): push delivery for events (`client.events(..., { mode: "stream" })`), on the
+   * SDK's own Events runtime. Pass `() => import("@modelcontextprotocol/client/ext/events")` (SDK >= 2.6.0).
+   * Every connection then declares the `io.modelcontextprotocol/events` extension in its client
+   * capabilities. Without it nothing changes on the wire and `mode: "stream"` rejects; polling never
+   * uses it. If the loader fails, connections still come up and only `mode: "stream"` reports why.
+   */
+  eventsSdk?: EventsSdkLoader;
   /**
    * Opt-in (default OFF): route "load this skill" through `interactions`. The first
    * `readSkillFile` of a skill asks the broker (`gate("confirm", ...)`, payload
@@ -402,6 +411,7 @@ export class MCPClient {
   private retryCount = 0;
   private clientInfo?: ClientInfo;
   private extensions?: Record<string, object>;
+  private eventsSdk?: EventsSdkLoader;
   private versions?: readonly string[];
   private versionNegotiation?: VersionNegotiationOptions;
   private inputRequired?: InputRequiredOptions;
@@ -433,6 +443,7 @@ export class MCPClient {
     this.retryCount = cfg.retry ?? 0;
     this.clientInfo = cfg.clientInfo;
     this.files = resolveFilesOptions(cfg.experimental?.files);
+    this.eventsSdk = cfg.eventsSdk;
     this.extensions = this.files ? { [FILES_EXT]: clientFilesSettings(this.files), ...(cfg.extensions ?? {}) } : cfg.extensions;
     this.versions = cfg.versions;
     this.versionNegotiation = cfg.versionNegotiation;
@@ -494,6 +505,7 @@ export class MCPClient {
       toError: (e, n) => this.toError(e, n, "protocol"),
       run: (op, exec) => this.run(op, exec),
       listTypes: (n, o) => this.listEvents(n, o),
+      streamEnabled: cfg.eventsSdk !== undefined,
       meta: (c, ctx) => this.withMeta(c, ctx),
     });
     // Skills are resources: a resources list_changed makes the cached skill catalog stale.
@@ -515,6 +527,7 @@ export class MCPClient {
       handlers,
       clientInfo: this.clientInfo,
       extensions: this.extensions,
+      eventsSdk: this.eventsSdk,
       defaultVersionNegotiation: this.versionNegotiation,
       defaultVersions: this.versions,
       defaultInputRequired: this.inputRequired,
@@ -1159,10 +1172,10 @@ export class MCPClient {
   }
 
   /**
-   * Subscribe to one event type (`events/poll` loop). Returns at once with a subscribable
+   * Subscribe to one event type (`events/poll` loop, or `events/stream` with `mode: "stream"` and `eventsSdk`). Returns at once with a subscribable
    * (`subscribe` / `getSnapshot` / `close`); it resumes from its last cursor after a reconnect,
    * honours the server's poll interval, dedupes on `eventId` and reports `truncated` as a gap.
-   * Each poll is a `kind: "event"` operation through the interceptor chain.
+   * Each poll, and each pushed event, is a `kind: "event"` operation through the interceptor chain.
    */
   events(server: string, name: string, input: Record<string, unknown> = {}, opts: EventsOpts = {}): EventSubscription {
     return this.eventsCtl.open(server, name, input, opts);
