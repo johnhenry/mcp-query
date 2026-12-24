@@ -53,9 +53,11 @@ export function urlElicitationPolicy(policy: UrlElicitationPolicy | undefined): 
   return async (op, next) => {
     const result = await next(op);
     // An MRTR `input_required` round, or a task waiting for input (tasks extension): same requests, same rule.
-    const waiting = isInputRequiredResult(result) || (op.kind === "task" && (result as { status?: unknown } | null)?.status === "input_required");
-    if (!waiting) return result;
-    const requests = (result as { inputRequests?: Record<string, { method: string; params?: Record<string, unknown> }> }).inputRequests;
+    // So is a finished task whose result is such a round: it stands in for the `tools/call` result.
+    const task = op.kind === "task" ? (result as { status?: unknown; result?: unknown } | null) : null;
+    const round = isInputRequiredResult(result) || task?.status === "input_required" ? result : isInputRequiredResult(task?.result) ? task.result : undefined;
+    if (round === undefined) return result;
+    const requests = (round as { inputRequests?: Record<string, { method: string; params?: Record<string, unknown> }> }).inputRequests;
     for (const [key, req] of Object.entries(requests ?? {})) {
       if (req.method !== "elicitation/create" || req.params?.mode !== "url") continue;
       const verdict = check(urlHost(req.params.url));

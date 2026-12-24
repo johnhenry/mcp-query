@@ -292,6 +292,44 @@ describe("tasks through the gateway", () => {
     expect(textOf(await consumer.callTool({ name: "a.t", arguments: {} }))).toBe("resolved");
     expect(forward.mock.calls.map((c) => c[1])).toEqual(["tasks/get", "tasks/get"]);
   });
+
+  it("a request for input in the result of a task the gateway resolved follows `interactions`, as a direct one does", async () => {
+    // A 2026-07-28 upstream (stubbed) whose first call ends as a task that asks for input, and whose retry is answered directly.
+    const run = async (interactions?: "forward" | "deny" | "answer") => {
+      const calls: unknown[] = [];
+      const round = { resultType: "input_required", requestState: "up-state", inputRequests: { q0: { method: "elicitation/create", params: { message: "Who?", requestedSchema: { type: "object", properties: {} } } } } };
+      const stub = {
+        connections: () => [{ name: "a", capabilities: { extensions: { [TASKS_EXT]: {} } }, supports: () => false, tools: new Map(), resources: new Map(), era: "modern", clientCapabilities: {} }],
+        connection: () => ({ era: "modern", clientCapabilities: {} }),
+        listTools: () => [{ name: "t" }],
+        callTool: async (_n: string, _a: unknown, o: { interaction?: { requestState?: string; inputResponses?: unknown } }) => {
+          calls.push(o.interaction);
+          return o.interaction?.requestState ? { content: [{ type: "text", text: "thanks" }] } : { taskId: "u1", status: "working", createdAt: "x", lastUpdatedAt: "x", ttlMs: null, content: [] };
+        },
+        forward: async () => ({ taskId: "u1", status: "completed", result: round }),
+        subscribeCapabilities: () => () => {},
+      } as unknown as MCPClient;
+      const audit: CallAuditEntry[] = [];
+      const gateway = createGateway(stub, { ...(interactions ? { interactions } : {}), audit: (e) => void audit.push(e) });
+      const [ct, st] = InMemoryTransport.createLinkedPair();
+      await gateway.connect(st);
+      const asked: unknown[] = [];
+      const consumer = new Client({ name: "c", version: "1" }, { capabilities: { elicitation: { form: {} } } });
+      consumer.setRequestHandler("elicitation/create", async (req) => (asked.push(req.params), { action: "accept", content: {} }));
+      await consumer.connect(ct);
+      closers.push(async () => { await consumer.close(); await gateway.close(); });
+      const got = await consumer.callTool({ name: "a.t", arguments: {} }).then(textOf, (e: { code?: number }) => e.code);
+      return { got, asked: asked.length, calls, audit };
+    };
+    const forwarded = await run("forward");
+    expect(forwarded).toMatchObject({ got: "thanks", asked: 1, audit: [] });
+    expect(forwarded.calls[1]).toMatchObject({ requestState: "up-state", inputResponses: { q0: { action: "accept" } } });
+    for (const mode of ["deny", "answer", undefined] as const) {
+      const refused = await run(mode);
+      expect(refused).toMatchObject({ got: -32003, asked: 0, audit: [{ kind: "task", server: "a", target: "t", outcome: "denied", interaction: { phase: "request" } }] });
+      expect(refused.calls).toHaveLength(1);
+    }
+  });
 });
 
 describe("tasks against a modern (2026-07-28) upstream", () => {

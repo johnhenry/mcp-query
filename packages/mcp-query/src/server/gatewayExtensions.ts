@@ -332,6 +332,8 @@ export interface ExtensionHost {
   skillFilter?: (server: string, uri: string) => boolean;
   /** Audit sink for refusals that never reach the interceptor chain. */
   audit?: (entry: CallAuditEntry) => void;
+  /** Throws when the result of a finished task is a request for input that the gateway's `interactions` mode refuses. */
+  judgeTaskResult?: (server: string, tool: string, result: unknown, meta: Record<string, unknown> | undefined) => void;
 }
 
 type HandlerCtx = { mcpReq: { envelope?: Record<string, unknown>; _meta?: Record<string, unknown>; inputResponses?: unknown } };
@@ -406,6 +408,7 @@ export function installExtensionHandlers(h: ExtensionHost): void {
       context: contextOf(meta, declared, conn, routingFromBody(method, params)),
       ...(interaction ? { interaction } : {}),
     });
+    if (method === "tasks/get") h.judgeTaskResult?.(ref.server, ref.tool, (res as { result?: unknown } | undefined)?.result, meta);
     // The consumer only ever sees the namespaced id.
     return (method === "tasks/get" ? { ...res, taskId: params.taskId } : res) as never;
   };

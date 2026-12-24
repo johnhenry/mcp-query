@@ -305,6 +305,11 @@ What forwarding does and does not do:
 - **`tools/call`, `prompts/get` and `resources/read`.** All three forward the same way, with the
   same redaction, `answerPolicy` (`kind: "resource"` for a read, `target` the URI), URL-host policy and
   audit. A read that carried an answer is never cached.
+- **A finished task counts as an answer.** An `input_required` inside the result of a finished task
+  (tasks extension) follows the same mode: refused and audited under `"deny"` and `"answer"`, elicitation
+  only and `urlElicitation`-checked under `"forward"`. A 2025-era upstream's is refused under `"forward"` too
+  when the gate waited for the task itself, because the call it could be relayed into is over. A task that
+  *waits* for input is the consumer's to answer with `tasks/update` and is not gated by `interactions`.
 - **2025-era upstreams are relayed too** ([below](#relaying-a-2025-era-upstreams-elicitation)).
 - **Never cached.** An interim `input_required` result is not a tool result and is never
   written to the cache, even for a `readOnlyHint` tool.

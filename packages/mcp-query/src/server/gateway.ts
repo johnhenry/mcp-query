@@ -362,7 +362,27 @@ function buildGatewayServer(client: MCPClient, opts: GatewayOptions = {}, ids: T
     const extensions = advertisedExtensions(client, opts.extensions, consumer);
     return Object.keys(extensions).length ? ({ ...staticCaps(), extensions } as Caps) : staticCaps();
   };
+  // ── a finished task's result ──
+  // The result of a finished task takes the place of the `tools/call` result, so an `input_required` in it is
+  // held to the same `interactions` mode as a direct one. The client that polled the task does not see it as a
+  // round (it only judges `tools/call` answers), so it is judged here, before the consumer can be asked anything.
+  const judgeTaskResult = (s: string, tool: string, result: unknown, meta: Record<string, unknown> | undefined): void => {
+    if (!isInputRequiredResult(result)) return;
+    const mode = interactionModeFor(opts.interactions, s);
+    const other = Object.entries(result.inputRequests ?? {}).find(([, r]) => r?.method !== "elicitation/create");
+    let why: string | undefined;
+    if (mode === "deny") why = `denied: ${s} asked for input, and this gateway does not relay interactions`;
+    else if (mode === "answer") why = `denied: ${s}.${tool} finished a task with a request for input, which this gateway does not relay`;
+    else if (other) why = `denied: ${s} sent a ${other[1]?.method} request ("${other[0]}"); only elicitation is forwarded`;
+    if (why === undefined) return;
+    opts.audit?.({
+      at: Date.now(), ms: 0, server: s, kind: "task", target: tool, principal: meta?.principal,
+      outcome: "denied", error: why, interaction: describeInteraction(result, undefined),
+    });
+    throw new AuthorizationError(why);
+  };
   installExtensionHandlers({
+    judgeTaskResult,
     client,
     server,
     ext: opts.extensions,
@@ -637,7 +657,14 @@ function buildGatewayServer(client: MCPClient, opts: GatewayOptions = {}, ids: T
       server: s, tool, meta: callerMeta, partition, declared, consumerTasks: Object.hasOwn(declared, TASKS_EXT),
       context: { ...(partition !== undefined ? { partition } : {}), ...(meta ? { meta } : {}), routing: route },
     });
-    if (task !== undefined) return task as never;
+    if (task !== undefined) {
+      if (!isInputRequiredResult(task)) return task as never;
+      judgeTaskResult(s, tool, task, callerMeta);
+      if (m) return m.settle(task) as never;
+      // `forward` to a 2025-era upstream: its rounds are relayed while the call is open, and this call is over,
+      // so there is nothing a consumer's answer could be handed to.
+      throw new MCPError("protocol", `${req.params.name} finished a task with a request for input, which cannot be answered through this gateway`, s);
+    }
     return (m ? m.settle(res) : res) as never;
   });
 
