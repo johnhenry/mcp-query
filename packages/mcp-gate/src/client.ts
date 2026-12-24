@@ -21,7 +21,7 @@ import { resolveCodeMode } from "./code-mode/config.js";
  * populates one), every key collapses to `${server}::`, identical across all tenants —
  * so an unconfigured gate behaves exactly like the un-tenant-aware default.
  */
-const tenantKey = (op: Operation) => `${op.peer}::${op.context?.partition ?? ""}`;
+export const tenantKey = (op: Operation) => `${op.peer}::${op.context?.partition ?? ""}`;
 
 export interface GateClientParts {
   client: MCPClient;

@@ -263,7 +263,11 @@ export interface GateConfig {
    * has no ambient authority and only a frozen `gate.<server>.<tool>(args)` API). Every call the program makes goes
    * through this gate's interceptor chain exactly like a direct `tools/call` (policy, approval, circuit breaker, rate
    * limit, redaction, audit with the run id); only the program's final result goes back to the model. The two tools
-   * themselves are NOT subject to `policy` or `rateLimit`: any caller of this gate can start a run or a search.
+   * themselves are judged too, before a run or a search starts: `policy` sees `kind: "call"`, `server: "gate"` and
+   * `target: "gate_execute"` / `"gate_search_api"`. A function policy decides as for any call; `deny` and `approve`
+   * globs match `gate.gate_execute` / `gate.gate_search_api`; an `allow` list that names neither tool still allows both
+   * (one that names either decides for both); `denyDestructive` does not apply to them. `rateLimit` applies with its
+   * own buckets, keyed the same way (`gate` and the tenant). `limits.maxRunsPerPrincipal` caps one caller's runs.
    * `true` / `"both"`: the two tools are added and every upstream tool stays listed. `"only"`: the two tools are the
    * whole tool surface. `{ mode, limits }` sets the mode and the per-run limits. Needs the optional peer
    * `quickjs-emscripten` (the gate fails to start without it, with the install command). Node `createGate` only.

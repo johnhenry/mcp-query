@@ -103,10 +103,11 @@ try { await gate.tracker.get_issue({ repo: "acme/app", id: 999 }); } catch (e) {
 | `too_large` | One tool result was bigger than the sandbox accepts, or the program is too long | Ask the tool for less (smaller page, fewer fields). |
 | `timeout` | Wall clock ran out, often a call waiting for approval | See below. Do not just run it again. |
 | `limit_calls`, `limit_cpu`, `limit_memory` | A limit was hit | Do the work in fewer calls, or in pieces. |
-| `busy` | The gate is already running its maximum number of programs | Wait a moment, try again once. |
+| `busy` | The gate is already running its maximum number of programs, or its maximum for you | Wait a moment, try again once. |
 | `error` | Any other failure in the program (`ReferenceError: 'fetch' is not defined (line 1, column N)`) | Read the message and fix the program. |
 
-An uncaught denial ends the run with the same text a direct call would get. `limit_calls` reads `a run may make at most 8 tool calls` (with the
+An uncaught denial ends the run with the same text a direct call would get. If the gate refuses `gate_execute` or `gate_search_api` itself, the
+call fails with `denied: call gate.gate_execute` (or `gate.gate_search_api`): stop, as for any denial. `limit_calls` reads `a run may make at most 8 tool calls` (with the
 operator's number).
 
 ## Approvals: you cannot grant them, and waiting is normal
