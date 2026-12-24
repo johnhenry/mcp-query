@@ -86,6 +86,53 @@ function fileParams(def: Operation["def"]): string[] {
   return Object.entries(props ?? {}).filter(([, v]) => isRecord(v) && v[FILE_KEYWORD] !== undefined && v[FILE_KEYWORD] !== false).map(([k]) => k);
 }
 
+/** Judge one tool result: refuse an upload round, strip or refuse download targets. Returns the result to pass on. */
+function judgeResult(op: Operation, result: Record<string, unknown>, policy: GateFilesPolicy | undefined): Record<string, unknown> {
+  // An upload round that reached the gate unhandled: deny by default, name the hosts, never the URLs.
+  const round = uploadRound(result);
+  if (round) {
+    const hosts = [...new Set(round.uploads.map(hostOf))];
+    const blocked = hosts.filter((h) => !hostAllowed(h, policy?.allowUploadHosts));
+    op.state.files = { phase: "upload", hosts, action: "refused" };
+    if (blocked.length > 0 || hosts.length === 0) {
+      throw new AuthorizationError(
+        `${round.label} refused: ${blocked.length ? `upload host(s) ${blocked.join(", ")} not on the gate's allowUploadHosts` : "no upload hosts to check"}. Uploads bypass the gate, so it denies them unless every target host is allowlisted.`,
+      );
+    }
+    throw new Error(
+      `${round.label} refused: its hosts (${hosts.join(", ")}) are allowlisted, but the gate does not relay upload rounds to consumers` +
+        (round.legacy ? "" : "; set experimental.files.upload to let the gate's own client perform them"),
+    );
+  }
+
+  // Download targets in the result (policy-configured gates only).
+  if (policy) {
+    const meta = isRecord(result._meta) ? result._meta : undefined;
+    const ext = meta && isRecord(meta[FILES_EXT]) ? (meta[FILES_EXT] as Record<string, unknown>) : undefined;
+    const downloads = Array.isArray(ext?.downloads) ? (ext!.downloads as unknown[]) : undefined;
+    if (meta && ext && downloads) {
+      const kept = downloads.filter((d) => hostAllowed(hostOf(d), policy.allowDownloadHosts));
+      if (kept.length < downloads.length) {
+        const dropped = [...new Set(downloads.filter((d) => !kept.includes(d)).map(hostOf))];
+        op.state.files = { phase: "download", hosts: dropped, action: policy.downloads === "refuse" ? "refused" : "stripped" };
+        if (policy.downloads === "refuse") {
+          throw new AuthorizationError(`result refused: download host(s) ${dropped.join(", ")} not on the gate's allowDownloadHosts`);
+        }
+        const nextExt: Record<string, unknown> = { ...ext };
+        if (kept.length) nextExt.downloads = kept;
+        else delete nextExt.downloads;
+        const nextMeta: Record<string, unknown> = { ...meta };
+        if (Object.keys(nextExt).length) nextMeta[FILES_EXT] = nextExt;
+        else delete nextMeta[FILES_EXT];
+        const out: Record<string, unknown> = { ...result, _meta: nextMeta };
+        if (!Object.keys(nextMeta).length) delete out._meta;
+        return out;
+      }
+    }
+  }
+  return result;
+}
+
 /**
  * The interceptor. Always installed by the gate (so an upstream upload round, in the old `upload_required`
  * shape or the current `input_required` + `_meta` one, is refused by default); the
@@ -102,6 +149,16 @@ export function filesGuard(policy: GateFilesPolicy | undefined): RequestIntercep
         throw new AuthorizationError(`file ${upload ? "upload" : "download"} to host "${host}" refused: not on the gate's ${upload ? "allowUploadHosts" : "allowDownloadHosts"}`);
       }
       return next(op);
+    }
+    // A finished task carries the tool's result inside the task: judge it like the result of a direct call. The gateway
+    // hands it to a consumer as the `tools/call` result (one that did not declare tasks) or in the `tasks/get` answer.
+    if (op.kind === "task") {
+      const answer = await next(op);
+      if (!isRecord(answer)) return answer;
+      const task = judgeResult(op, answer, policy);
+      if (!isRecord(task.result)) return task;
+      const inner = judgeResult(op, task.result, policy);
+      return inner === task.result ? task : { ...task, result: inner };
     }
     if (op.kind !== "call" && op.kind !== "query") return next(op);
 
@@ -120,50 +177,6 @@ export function filesGuard(policy: GateFilesPolicy | undefined): RequestIntercep
     }
 
     const result = await next(op);
-    if (!isRecord(result)) return result;
-
-    // An upload round that reached the gate unhandled: deny by default, name the hosts, never the URLs.
-    const round = uploadRound(result);
-    if (round) {
-      const hosts = [...new Set(round.uploads.map(hostOf))];
-      const blocked = hosts.filter((h) => !hostAllowed(h, policy?.allowUploadHosts));
-      op.state.files = { phase: "upload", hosts, action: "refused" };
-      if (blocked.length > 0 || hosts.length === 0) {
-        throw new AuthorizationError(
-          `${round.label} refused: ${blocked.length ? `upload host(s) ${blocked.join(", ")} not on the gate's allowUploadHosts` : "no upload hosts to check"}. Uploads bypass the gate, so it denies them unless every target host is allowlisted.`,
-        );
-      }
-      throw new Error(
-        `${round.label} refused: its hosts (${hosts.join(", ")}) are allowlisted, but the gate does not relay upload rounds to consumers` +
-          (round.legacy ? "" : "; set experimental.files.upload to let the gate's own client perform them"),
-      );
-    }
-
-    // Download targets in the result (policy-configured gates only).
-    if (policy) {
-      const meta = isRecord(result._meta) ? result._meta : undefined;
-      const ext = meta && isRecord(meta[FILES_EXT]) ? (meta[FILES_EXT] as Record<string, unknown>) : undefined;
-      const downloads = Array.isArray(ext?.downloads) ? (ext!.downloads as unknown[]) : undefined;
-      if (meta && ext && downloads) {
-        const kept = downloads.filter((d) => hostAllowed(hostOf(d), policy.allowDownloadHosts));
-        if (kept.length < downloads.length) {
-          const dropped = [...new Set(downloads.filter((d) => !kept.includes(d)).map(hostOf))];
-          op.state.files = { phase: "download", hosts: dropped, action: policy.downloads === "refuse" ? "refused" : "stripped" };
-          if (policy.downloads === "refuse") {
-            throw new AuthorizationError(`result refused: download host(s) ${dropped.join(", ")} not on the gate's allowDownloadHosts`);
-          }
-          const nextExt: Record<string, unknown> = { ...ext };
-          if (kept.length) nextExt.downloads = kept;
-          else delete nextExt.downloads;
-          const nextMeta: Record<string, unknown> = { ...meta };
-          if (Object.keys(nextExt).length) nextMeta[FILES_EXT] = nextExt;
-          else delete nextMeta[FILES_EXT];
-          const out: Record<string, unknown> = { ...result, _meta: nextMeta };
-          if (!Object.keys(nextMeta).length) delete out._meta;
-          return out;
-        }
-      }
-    }
-    return result;
+    return isRecord(result) ? judgeResult(op, result, policy) : result;
   };
 }

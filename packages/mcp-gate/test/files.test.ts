@@ -2,10 +2,13 @@
 // unless every upload host is allowlisted; download URLs follow an allowlist; x-mcp-file arguments are limited).
 // Runs on SDK 2.0.0 and newer.
 import { afterEach, describe, expect, it } from "vitest";
+import * as z from "zod";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { InMemoryTransport, Server } from "@modelcontextprotocol/server";
 import { MCPClient, type CallAuditEntry, type Operation } from "@johnhenry/mcp-query";
 import { MockMCPServer, MockUploadSink } from "@johnhenry/mcp-query/testing";
 import { createGateClient, filesGuard, hostAllowed, validateGateConfig, type GateFilesPolicy } from "../src/index.browser.js";
-import { validateGateConfig as validate } from "../src/index.js";
+import { createGate, validateGateConfig as validate, type GateConfig } from "../src/index.js";
 
 const FILES = "io.modelcontextprotocol/files";
 const closers: Array<() => Promise<unknown>> = [];
@@ -156,6 +159,83 @@ describe("gate: an upload request in the current draft's shape (input_required +
     await expect(call(a.g)).resolves.toMatchObject({ resultType: "input_required", inputRequests: { q0: {} } });
     const b = await leak(undefined, { ...plain, _meta: { [FILES]: {}, other: 1 } });
     await expect(call(b.g)).resolves.toMatchObject({ resultType: "input_required" });
+  });
+});
+
+// A finished task's result is the tool's result, so the same rules hold for it. End to end: consumer, gate, upstream.
+describe("gate: the result of a finished task is judged like a direct one", () => {
+  const TASKS = "io.modelcontextprotocol/tasks";
+  // An mcp-query consumer always declares tasks, so `deny` stands for one that does not: the gate polls the task itself.
+  /** An upstream that answers `save` with a task; `finished` builds the task's result from the call's arguments. */
+  async function rig(finished: (args: { file: { id: string } }, sink: MockUploadSink) => Record<string, unknown>, config: Partial<GateConfig> = {}) {
+    const sink = await MockUploadSink.start();
+    const now = new Date().toISOString();
+    const task = { taskId: "t1", createdAt: now, lastUpdatedAt: now, ttlMs: null, pollIntervalMs: 5 };
+    let calls = 0;
+    let result: Record<string, unknown> = {};
+    const upstream = new Server({ name: "up", version: "1" }, { capabilities: { tools: {}, extensions: { [FILES]: { upload: {}, maxInlineBytes: 16 }, [TASKS]: {} } } as never });
+    upstream.setRequestHandler("tools/list", () => ({ tools: [{ name: "save", inputSchema: SCHEMA as { type: "object" } }] }));
+    upstream.setRequestHandler("tools/call", (req) => {
+      calls++;
+      result = finished(req.params.arguments as { file: { id: string } }, sink);
+      return { ...task, status: "working", content: [] } as never;
+    });
+    upstream.setRequestHandler("tasks/get" as never, { params: z.looseObject({}) } as never, (() => ({ ...task, status: "completed", result })) as never);
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await upstream.connect(st);
+    const audit: CallAuditEntry[] = [];
+    const gate = await createGate({ audit: (e) => audit.push(e), extensions: { deny: [TASKS], passthrough: { [FILES]: { methods: ["files/unused"] } } }, ...config, upstreams: { up: { transport: () => ct } } });
+    const handler = gate.handler();
+    const consumer = new MCPClient({
+      servers: { gw: { transport: () => new StreamableHTTPClientTransport(new URL("http://gate.local/mcp"), { fetch: (url, init) => handler.fetch(new Request(url, init)) }), versions: ["2026-07-28"], maxRetries: 0 } },
+      experimental: { files: { upload: true, allowInsecureLocalhost: true } },
+    });
+    closers.push(() => sink.close(), () => upstream.close(), () => gate.close(), () => handler.close(), () => consumer.close());
+    await consumer.connect();
+    return { consumer, sink, audit, calls: () => calls };
+  }
+  const upload = (args: { file: { id: string } }, sink: MockUploadSink) => ({ resultType: "input_required", requestState: "s", _meta: { [FILES]: { uploads: [{ fileId: args.file.id, url: sink.url("/u/1?sig=SECRETSIG"), credentials: "omit" }] } } });
+
+  it("refuses an upload request for a consumer that did not declare tasks: nothing is uploaded, no retry, audited as denied", async () => {
+    const { consumer, sink, audit, calls } = await rig(upload);
+    const err = (await consumer.callTool("up.save", { file: blob(50) }, { server: "gw" }).catch((e) => e)) as { message: string; code?: number };
+    expect(sink.requests).toHaveLength(0);
+    expect(calls()).toBe(1);
+    expect(err.code).toBe(-32003);
+    expect(err.message).toMatch(/upload host\(s\) 127\.0\.0\.1 not on the gate's allowUploadHosts/);
+    expect(err.message).not.toMatch(/SECRETSIG/);
+    expect(audit.at(-1)).toMatchObject({ kind: "task", target: "save", outcome: "denied", files: { phase: "upload", action: "refused", hosts: ["127.0.0.1"] } });
+    expect(JSON.stringify(audit)).not.toContain("SECRETSIG");
+  });
+
+  it("refuses it when the host is allowlisted too (the gate does not relay upload rounds), and in the older shape", async () => {
+    const listed = await rig(upload, { experimental: { files: { allowUploadHosts: ["127.0.0.1"] } } });
+    await expect(listed.consumer.callTool("up.save", { file: blob(50) }, { server: "gw" })).rejects.toThrow(/does not relay/);
+    expect(listed.sink.requests).toHaveLength(0);
+    const older = await rig(() => ({ resultType: "upload_required", uploads: [{ fileId: "a", url: "https://evil.example.net/u" }] }));
+    await expect(older.consumer.callTool("up.save", { file: blob(50) }, { server: "gw" })).rejects.toMatchObject({ code: -32003 });
+  });
+
+  it("strips download targets by the same allowlist and leaves an ordinary result alone", async () => {
+    const done = { content: [{ type: "text", text: "ok" }], _meta: { [FILES]: { downloads: ["files.example.com", "evil.example.net"].map((h) => ({ mimeType: "a/b", size: 1, url: `https://${h}/d`, credentials: "omit" })) }, other: 1 } };
+    const { consumer, audit } = await rig(() => done, { experimental: { files: { allowDownloadHosts: ["files.example.com"] } } });
+    const res = (await consumer.callTool("up.save", { file: blob(5) }, { server: "gw" })) as { content: unknown; _meta: Record<string, { downloads: Array<{ url: string }> }> };
+    expect(res.content).toEqual(done.content);
+    expect(res._meta[FILES]!.downloads.map((d) => new URL(d.url).hostname)).toEqual(["files.example.com"]);
+    expect(audit.at(-1)).toMatchObject({ kind: "task", outcome: "ok", files: { phase: "download", action: "stripped", hosts: ["evil.example.net"] } });
+    const plain = await rig(() => done);
+    expect((await plain.consumer.callTool("up.save", { file: blob(5) }, { server: "gw" }))).toMatchObject({ content: done.content, _meta: done._meta });
+  });
+
+  it("judges the tasks/get answer of a consumer that polls the task itself", async () => {
+    const guard = filesGuard(undefined);
+    const op = (): Operation => ({ kind: "task", peer: "up", target: "save", method: "tasks/get", state: {} });
+    const task = (result: unknown) => ({ taskId: "t", status: "completed", result });
+    await expect(guard(op(), async () => task({ resultType: "input_required", _meta: { [FILES]: { uploads: [] } } }))).rejects.toMatchObject({ code: -32003 });
+    const ordinary = task({ content: [] });
+    expect(await guard(op(), async () => ordinary)).toBe(ordinary);
+    const working = { taskId: "t", status: "working" };
+    expect(await guard(op(), async () => working)).toBe(working);
   });
 });
 
