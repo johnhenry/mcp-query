@@ -222,7 +222,9 @@ Publishing and checking cards from the rest of the toolchain:
 
 - **Gate:** `@johnhenry/mcp-gate` builds a card for its own endpoint (`gateServerCard(config)`) and serves it at
   `<url>/server-card` (`createGateCardHandler(config)`). It describes the gate only; upstream names appear only if you set
-  `card.listUpstreams`. See the [gate README](packages/mcp-gate/README.md#server-card-sep-2127).
+  `card.listUpstreams`. `createGateCatalogHandler(config)` serves an AI Catalog at `/.well-known/ai-catalog.json` that points
+  at that card, so `--from-domain` finds a domain that only runs a gate (catalog format 0.9, pre-1.0 and may change).
+  See the [gate README](packages/mcp-gate/README.md#server-card-sep-2127).
 - **Connection preflight:** `cardPreflight: { cardUrl }` on a connection reads the card first and uses its supported
   protocol versions to pick the handshake (no failed probe). Best-effort and opt-in: a missing or stale card is ignored,
   explicit `versions` win, and the live server always has the last word.

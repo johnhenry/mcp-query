@@ -1,7 +1,7 @@
 // #85: the gate publishes a Server Card for its own endpoint; it never describes the upstreams unless asked.
 import { describe, expect, it } from "vitest";
-import { compareCardToLive, fetchServerCard, parseServerCard } from "@johnhenry/mcp-query/discovery";
-import { createGateCardHandler, gateCardUrl, gateServerCard, GATE_CARD_META_KEY } from "../src/index.js";
+import { compareCardToLive, discoverFromDomain, fetchServerCard, parseServerCard } from "@johnhenry/mcp-query/discovery";
+import { createGateCardHandler, createGateCatalogHandler, gateAiCatalog, gateCardUrl, gateServerCard, GATE_CARD_META_KEY } from "../src/index.js";
 import { validateGateConfig } from "../src/validate.js";
 import type { GateConfig } from "../src/config.js";
 
@@ -92,6 +92,58 @@ describe("createGateCardHandler", () => {
     expect(url).toBe("https://gate.example.com/mcp/server-card");
     const versions = card.remotes![0]!.supportedProtocolVersions!;
     expect(compareCardToLive(card, { connectedUrl: "https://gate.example.com/mcp", negotiatedVersion: versions[0], supportedVersions: versions }).filter((x) => x.kind === "differs")).toEqual([]);
+  });
+});
+
+describe("AI Catalog (#144)", () => {
+  const catalogUrl = "https://gate.example.com/.well-known/ai-catalog.json";
+
+  it("lists the gate's own card, in the 0.9 format, and nothing about upstreams", () => {
+    expect(gateAiCatalog(config)).toEqual({
+      specVersion: "0.9",
+      entries: [{ identifier: "urn:air:example.com:gate:mcp", type: "application/mcp-server-card+json", url: "https://gate.example.com/mcp/server-card" }],
+    });
+    // Not even with listUpstreams: names belong to the card, not to the domain's catalog.
+    const json = JSON.stringify(gateAiCatalog(config, { listUpstreams: true }));
+    for (const leak of ["payroll-secret", "hr-notes", "internal.corp", "s3cret", "upstream"]) expect(json).not.toContain(leak);
+  });
+
+  it("specVersion, identifier and card fields can be overridden; bad ones throw", () => {
+    const c = gateAiCatalog(config, { specVersion: "1.0", identifier: "urn:x:gate", url: "https://g.example/x/mcp" });
+    expect(c).toEqual({ specVersion: "1.0", entries: [{ identifier: "urn:x:gate", type: "application/mcp-server-card+json", url: "https://g.example/x/mcp/server-card" }] });
+    expect(() => gateAiCatalog(config, { specVersion: "1" })).toThrow(/Major\.Minor/);
+    expect(() => gateAiCatalog(config, { identifier: "" })).toThrow(/identifier/);
+    expect(() => gateAiCatalog({ upstreams: {} })).toThrow(/card\.url/);
+  });
+
+  it("discoverFromDomain reads the served catalog and finds the gate's card", async () => {
+    const card = createGateCardHandler(config);
+    const catalog = createGateCatalogHandler(config);
+    const f = (async (input: string | URL | Request, init?: RequestInit) => {
+      const req = new Request(input as string, init);
+      return catalog(req) ?? card(req) ?? new Response("nope", { status: 404 });
+    }) as typeof fetch;
+    const found = await discoverFromDomain("gate.example.com", { fetch: f });
+    expect(found).toMatchObject({ catalogUrl, specVersion: "0.9", skipped: [] });
+    expect(found.entries).toHaveLength(1);
+    expect(found.entries[0]).toMatchObject({ identifier: "urn:air:example.com:gate:mcp", sameOrigin: true, cardUrl: "https://gate.example.com/mcp/server-card" });
+    expect(found.entries[0]!.error).toBeUndefined();
+    expect(found.entries[0]!.card).toEqual(gateServerCard(config));
+  });
+
+  it("answers only its own path, with the catalog media type; 405 for POST; the card handler does not serve it", async () => {
+    const handle = createGateCatalogHandler(config);
+    const res = handle(new Request(catalogUrl))!;
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("application/ai-catalog+json");
+    expect(res.headers.get("access-control-allow-origin")).toBe("*");
+    expect(await handle(new Request(catalogUrl, { method: "HEAD" }))!.text()).toBe("");
+    expect(handle(new Request(catalogUrl, { method: "OPTIONS" }))!.status).toBe(204);
+    expect(handle(new Request(catalogUrl, { method: "POST" }))!.status).toBe(405);
+    expect(handle(new Request("https://gate.example.com/mcp"))).toBeUndefined();
+    expect(handle(new Request("https://gate.example.com/mcp/server-card"))).toBeUndefined();
+    // Nothing new is served unless the catalog handler is mounted.
+    expect(createGateCardHandler(config)(new Request(catalogUrl))).toBeUndefined();
   });
 });
 
