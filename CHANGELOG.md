@@ -15,6 +15,8 @@ Monorepo-level changelog — package-level detail lives with each package.
 
 ### Added
 
+- `@johnhenry/mcp-query`: opt-in push delivery for events (`mode: "stream"` with `eventsSdk`, MCP SDK >= 2.6.0). [Issue #83](https://github.com/johnhenry/mcp-query/issues/83)
+- `@johnhenry/mcp-gate`: `createGateCatalogHandler(config)` serves an AI Catalog (0.9 format) that points at the gate's Server Card. [Issue #144](https://github.com/johnhenry/mcp-query/issues/144)
 - `@johnhenry/mcp-gate@0.3.0`: first-class human approval. `GatePolicyRules.approve?: string[]` (glob ids that need sign-off), function policies may return `"approve"`, and `createGate({ approval: { broker?, handler?, timeoutMs?, onTimeout? } })` resolves approvals through an `InteractionBroker` (new `gate.approvals`). Fails closed on timeout/handler error/no approval config. New exported types `ApprovalConfig`, `ApprovalRequest`. Requires `@johnhenry/mcp-query@^0.2.0`. [Issue #43](https://github.com/johnhenry/mcp-query/issues/43)
 - `@johnhenry/mcp-query@0.2.0`: `AuthzVerdict` gains `"approve"`; `authorize(policy, { onApprove })` (new `AuthorizeOptions`) -- an `"approve"` verdict without `onApprove` is denied. Docs: approval pattern in `docs/human-in-the-loop.md`. [Issue #43](https://github.com/johnhenry/mcp-query/issues/43)
 
