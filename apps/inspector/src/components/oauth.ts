@@ -50,7 +50,7 @@ export class OAuth extends Reactive {
               ${v.issuer.expected ? ` expected <code>${esc(v.issuer.expected)}</code>` : ""}${v.issuer.received ? ` received <code>${esc(v.issuer.received)}</code>` : ""}
               <div class="muted">${esc(v.issuer.detail)}</div></dd>
             <dt>DPoP</dt>
-            <dd data-field="dpop"><span class="state ${v.dpop.enabled ? "state-ready" : "state-connecting"}">${v.dpop.enabled ? "on" : "off"}</span>
+            <dd data-field="dpop"><span class="state ${v.dpop.enabled && v.dpop.bound !== false ? "state-ready" : "state-connecting"}">${v.dpop.enabled ? (v.dpop.bound === false ? "on, token not bound" : "on") : "off"}</span>
               ${v.dpop.thumbprint ? ` key thumbprint <code>${esc(v.dpop.thumbprint)}</code>${v.dpop.alg ? ` (${esc(v.dpop.alg)})` : ""}` : ""}
               <div class="muted">${esc(v.dpop.detail)}</div></dd>
           </dl>
@@ -64,7 +64,15 @@ export class OAuth extends Reactive {
 
     this.querySelectorAll<HTMLButtonElement>("[data-reauth]").forEach((b) => (b.onclick = () => void reauthServer(b.dataset.reauth!)));
     this.querySelectorAll<HTMLButtonElement>("[data-clear]").forEach(
-      (b) => (b.onclick = () => { authProviders.get(b.dataset.clear!)?.invalidateCredentials?.("all"); clearSteps(b.dataset.clear!); this.update(); }),
+      (b) => (b.onclick = async () => {
+        try {
+          await authProviders.get(b.dataset.clear!)?.invalidateCredentials?.("all");
+        } catch (e) {
+          alert("could not remove the DPoP key: " + (e instanceof Error ? e.message : String(e)));
+        }
+        clearSteps(b.dataset.clear!);
+        this.update();
+      }),
     );
   }
 }

@@ -11,6 +11,8 @@ export interface TargetSpec {
   url?: string;
   /** Connect directly from the browser (http/sse) so OAuth runs + is observable here. */
   direct?: boolean;
+  /** Direct connections only: ask for DPoP-bound tokens (RFC 9449). Off unless set. */
+  dpop?: boolean;
 }
 
 export class WebSocketProxyTransport implements Transport {

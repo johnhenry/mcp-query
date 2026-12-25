@@ -25,6 +25,9 @@ export class Connections extends Reactive {
         <label class="inline" title="connect directly from the browser so OAuth runs + is observable">
           <input type="checkbox" name="direct" /> direct (browser OAuth)
         </label>
+        <label class="inline" title="direct connections only: ask for tokens bound to a key kept in this browser (RFC 9449)">
+          <input type="checkbox" name="dpop" /> DPoP
+        </label>
         <button type="submit">connect</button>
         <button type="button" id="demo-app" title="stdio: npx tsx fixtures/mcp-app-demo.ts (runs relative to apps/inspector, where npm run dev starts the proxy)">+ demo MCP App server</button>
       </form>
@@ -50,6 +53,7 @@ export class Connections extends Reactive {
         args: String(fd.get("args") || "").split(" ").filter(Boolean),
         url: String(fd.get("url") || "") || undefined,
         direct: fd.get("direct") === "on",
+        ...(fd.get("direct") === "on" && fd.get("dpop") === "on" ? { dpop: true } : {}),
       };
       try {
         await connectServer({ name: String(fd.get("name")), ...spec });
