@@ -34,7 +34,7 @@ export function payloadCheck(server: string, name: string, schema: Record<string
   if (known) return known;
   let check: PayloadCheck;
   try {
-    // Ajv's `$async` makes validation return a promise, which the SDK's wrapper reads as "valid".
+    // An Ajv extension, not JSON Schema.
     if ("$async" in schema) throw new Error('"$async" is not JSON Schema');
     // The engine is shared by every server and looks schemas up by `$id`: with it, one server's schema could answer for another's.
     const { $id: _id, ...rest } = schema;
