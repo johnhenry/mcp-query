@@ -107,6 +107,30 @@ describe("useEventTypes", () => {
 });
 
 describe("useEvents", () => {
+  it("hands out what was not delivered: `rejections`, and `onRejected` through the latest render", async () => {
+    const { server, client, src } = setup();
+    server.spec.events!.types = [{ name: "incident.created", payloadSchema: { type: "object", required: ["title"] } }];
+    await client.connect();
+    const got: string[] = [];
+    function Checked({ tag }: { tag: string }) {
+      const { events, rejections, status } = useEvents("s", "incident.created", {}, { pollFloorMs: 0, onRejected: (r) => got.push(`${tag}:${r.eventId}`) });
+      return <span data-testid="checked">{`${status} ${events.length} ${rejections.map((r) => r.reason).join()}`}</span>;
+    }
+    const ui = (tag: string) => (
+      <MCPProvider client={client}>
+        <Checked tag={tag} />
+      </MCPProvider>
+    );
+    const { rerender } = render(ui("a"));
+    await waitFor(() => expect(screen.getByTestId("checked").textContent).toBe("live 0 "));
+    rerender(ui("b"));
+    const bad = src.emit("incident.created", { id: 1 });
+    src.emit("incident.created", { title: "ok" });
+    await waitFor(() => expect(screen.getByTestId("checked").textContent).toBe("live 1 schema"));
+    expect(got).toEqual([`b:${bad.eventId}`]);
+    await teardown(client, server);
+  });
+
   it("streams events into the render, exposes the cursor, and polls on refresh()", async () => {
     const { server, client, src } = setup();
     await client.connect();

@@ -5,11 +5,11 @@
 // the era-gate check).
 //
 // Every shape below was read from the extension spec, not from the issue:
-//   https://github.com/modelcontextprotocol/ext-events/blob/c77b843/specification/beta/events/events.mdx
+//   https://github.com/modelcontextprotocol/ext-events/blob/537c03d/specification/beta/events/events.mdx
 //   https://modelcontextprotocol.io/extensions/events
 //   https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3415-events-extension.md
 // Schemas are loose (unknown fields pass through) so additive spec growth does not
-// break a client. No `schema.ts` is published for this extension; the .mdx is normative.
+// break a client. The repository also publishes a `schema/beta/schema.ts` generated from the same text; the .mdx is normative.
 //
 // Implemented: `events/list`, `events/poll`, `notifications/events/list_changed`.
 // `events/stream` (push) runs on the SDK's own runtime instead (eventsSdk.ts, SDK >= 2.6.0).
@@ -48,6 +48,8 @@ export type EventDelivery = z.infer<typeof EventDeliverySchema>;
 /** One entry of `events/list`: an event type a server can deliver. */
 export const EventTypeSchema = z.looseObject({
   name: z.string(),
+  /** Human-readable name for display; show `name` when it is absent. */
+  title: z.string().optional(),
   description: z.string().optional(),
   /** Any non-empty subset of poll | push | webhook. Unknown future modes are kept as strings. */
   delivery: z.array(z.string()).default([]),
@@ -92,6 +94,9 @@ export const PollEventsResultSchema = z.looseObject({
   nextPollMs: z.number().optional(),
 });
 export type PollEventsResult = z.infer<typeof PollEventsResultSchema>;
+
+/** The poll envelope with its events still unread, so one bad event does not cost the batch (and block the cursor for good). */
+export const PollEventsEnvelopeSchema = PollEventsResultSchema.extend({ events: z.array(z.unknown()).default([]) });
 
 /** `notifications/events/list_changed` carries no params of its own. */
 export const EventsListChangedParamsSchema = z.looseObject({}).optional();
