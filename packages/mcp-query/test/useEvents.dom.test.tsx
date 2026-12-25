@@ -109,7 +109,6 @@ describe("useEventTypes", () => {
 describe("useEvents", () => {
   it("hands out what was not delivered: `rejections`, and `onRejected` through the latest render", async () => {
     const { server, client, src } = setup();
-    server.spec.events!.types = [{ name: "incident.created", payloadSchema: { type: "object", required: ["title"] } }];
     await client.connect();
     const got: string[] = [];
     function Checked({ tag }: { tag: string }) {
@@ -124,9 +123,9 @@ describe("useEvents", () => {
     const { rerender } = render(ui("a"));
     await waitFor(() => expect(screen.getByTestId("checked").textContent).toBe("live 0 "));
     rerender(ui("b"));
-    const bad = src.emit("incident.created", { id: 1 });
+    const bad = src.emit("incident.created", "not an object" as never);
     src.emit("incident.created", { title: "ok" });
-    await waitFor(() => expect(screen.getByTestId("checked").textContent).toBe("live 1 schema"));
+    await waitFor(() => expect(screen.getByTestId("checked").textContent).toBe("live 1 malformed"));
     expect(got).toEqual([`b:${bad.eventId}`]);
     await teardown(client, server);
   });

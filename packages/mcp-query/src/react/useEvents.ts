@@ -111,7 +111,7 @@ export interface UseEventsOptions extends Omit<EventsOpts, "onEvent" | "onGap" |
   onEvent?: (event: EventOccurrence) => void;
   /** Called when the server reports a gap (`truncated: true`). */
   onGap?: (gap: EventGap) => void;
-  /** Called for each event that was not delivered because it is malformed or does not match `payloadSchema`. */
+  /** Called for each malformed event a poll returned; it is not delivered. */
   onRejected?: (rejection: EventRejection) => void;
   /** Called when the resume cursor changes: persist it to resume after a reload. */
   onCursor?: (cursor: string | null) => void;
@@ -126,7 +126,7 @@ export interface UseEventsResult {
   /** Gaps the server reported (`truncated: true`); nothing here is silent. */
   gaps: readonly EventGap[];
   truncated: boolean;
-  /** Events kept back because they were malformed or did not match `payloadSchema` (newest 100, without payload). */
+  /** Malformed events, which were not delivered (newest 100, without their content). */
   rejections: readonly EventRejection[];
   error?: MCPError;
   /** True while a poll has succeeded (or the stream opened) and the subscription is running. */
@@ -189,7 +189,7 @@ export function useEvents(
     setSub(s);
     return () => s?.close();
     // The cursor is an INITIAL position: changing it later must not restart the subscription.
-  }, [client, server, name, inputKey, opts.skip, opts.mode, opts.validatePayload, opts.maxAgeMs, opts.maxEvents, opts.pollFloorMs, opts.fallbackPollMs]);
+  }, [client, server, name, inputKey, opts.skip, opts.mode, opts.maxAgeMs, opts.maxEvents, opts.pollFloorMs, opts.fallbackPollMs]);
 
   const snapshot = useSyncExternalStore(
     sub?.subscribe ?? NOOP_SUBSCRIBE,

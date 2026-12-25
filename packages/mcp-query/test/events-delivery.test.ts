@@ -1,5 +1,5 @@
 // What a subscription does with a server that sends rubbish, floods, or changes an event type's schema:
-// payload checks, bounded memory, no tight loops, no lost or doubled events. Polling runs on every SDK;
+// bounded memory, no tight loops, no lost or doubled events. Polling runs on every SDK;
 // push needs the SDK's Events runtime (>= 2.6.0).
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -7,10 +7,8 @@ import * as z from "zod";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { MCPClient } from "../src/core/client.js";
-import { EVENTS_LIST_CHANGED } from "../src/core/eventsExt.js";
 import type { EventsOpts, EventSubscription } from "../src/core/events.js";
 import type { EventsSdk } from "../src/core/eventsSdk.js";
-import type { RequestInterceptor } from "../src/core/interceptors.js";
 import { MockMCPServer } from "../src/testing/mockServer.js";
 import type { MockEventType } from "../src/testing/mockEvents.js";
 
@@ -36,9 +34,9 @@ async function until(cond: () => boolean, what: string, ms = 8000): Promise<void
 const NUMBER = { type: "object", required: ["n"], properties: { n: { type: "number" } } };
 const type = (over: Partial<MockEventType> = {}): MockEventType => ({ name: "e", delivery: ["poll", "push"], payloadSchema: NUMBER, ...over });
 
-async function setup(t: MockEventType = type(), interceptors: RequestInterceptor[] = []) {
+async function setup(t: MockEventType = type()) {
   const server = new MockMCPServer({ events: { types: [t], nextPollMs: 0 } });
-  const client = new MCPClient({ servers: { s: { transport: server.transport, versions: [V], maxRetries: 0 } }, interceptors, ...(hasSdk ? { eventsSdk } : {}) });
+  const client = new MCPClient({ servers: { s: { transport: server.transport, versions: [V], maxRetries: 0 } }, ...(hasSdk ? { eventsSdk } : {}) });
   closers.push(() => server.close(), () => client.close());
   await client.connect();
   const src = server.events!;
@@ -55,112 +53,11 @@ async function setup(t: MockEventType = type(), interceptors: RequestInterceptor
       return { resultType: "complete", ...(fn(p.cursor, i++) as object) };
     }) as never;
   };
-  const announce = () => (client.connection("s")!.sdk.transport as { onmessage?: (m: unknown) => void }).onmessage!({ jsonrpc: "2.0", method: EVENTS_LIST_CHANGED });
-  return { server, client, src, open, answer, announce };
+  return { server, client, src, open, answer };
 }
 const ns = (sub: EventSubscription) => sub.getSnapshot().events.map((e) => e.data.n);
 const live = (sub: EventSubscription) => until(() => sub.getSnapshot().status === "live", "the subscription to be live");
 const occurrence = (n: number, over: object = {}) => ({ eventId: `evt_${n}`, name: "e", timestamp: "2026-12-25T00:00:00Z", data: { n }, ...over });
-
-for (const mode of ["poll", "stream"] as const) {
-  describe.skipIf(mode === "stream" && !hasSdk)(`payloadSchema, mode "${mode}"`, () => {
-    it("keeps an event that does not match from the app and reports it; the ones around it arrive", async () => {
-      const { src, open } = await setup();
-      const seen: unknown[] = [];
-      const rejected: unknown[] = [];
-      const sub = open({ mode, onEvent: (e) => seen.push(e.data.n), onRejected: (r) => rejected.push(r) });
-      await live(sub);
-      src.emit("e", { n: 1 });
-      const bad = src.emit("e", { n: "secret-value" });
-      src.emit("e", { n: 3 });
-      await until(() => seen.length === 2 && rejected.length === 1, "two events and a rejection");
-      expect(seen).toEqual([1, 3]);
-      expect(rejected).toEqual([{ at: expect.any(Number), eventId: bad.eventId, reason: "schema", message: expect.stringMatching(/number/) }]);
-      expect(JSON.stringify(rejected)).not.toContain("secret-value");
-      await until(() => sub.getSnapshot().cursor === "c3", "the cursor to pass it");
-      expect(sub.getSnapshot()).toMatchObject({ status: "live", delivered: 2, rejected: 1, rejections: rejected });
-    });
-
-    it("validatePayload: false delivers it", async () => {
-      const { src, open } = await setup();
-      const sub = open({ mode, validatePayload: false });
-      await live(sub);
-      src.emit("e", { n: "x" });
-      await until(() => ns(sub).length === 1, "the event");
-      expect(sub.getSnapshot().rejected).toBe(0);
-    });
-
-    it("checks what the server sent, not what a redactor made of it", async () => {
-      const redact: RequestInterceptor = async (op, next) => {
-        const res = (await next(op)) as { events?: Array<{ data: object }> };
-        if (op.kind !== "event" || op.method === "events/list" || !res.events) return res;
-        return { ...res, events: res.events.map((e) => ({ ...e, data: { n: "[redacted]" } })) };
-      };
-      const { src, open } = await setup(type(), [redact]);
-      const sub = open({ mode });
-      await live(sub);
-      src.emit("e", { n: 1 });
-      await until(() => ns(sub).length === 1, "the event");
-      expect(ns(sub)).toEqual(["[redacted]"]);
-      expect(sub.getSnapshot().rejected).toBe(0);
-    });
-
-    it("re-reads the type before rejecting: an event of a newer schema is delivered once", async () => {
-      const { server, src, open } = await setup(type({ payloadSchema: { ...NUMBER, additionalProperties: false } }));
-      const sub = open({ mode });
-      await live(sub);
-      server.spec.events!.types = [type({ payloadSchema: { ...NUMBER, properties: { ...NUMBER.properties, extra: {} }, additionalProperties: false } })];
-      src.emit("e", { n: 1, extra: true });
-      await until(() => ns(sub).length === 1, "the event");
-      expect(sub.getSnapshot()).toMatchObject({ delivered: 1, rejected: 0 });
-      // A mismatch right after does not cause another listing.
-      const lists = src.listCalls;
-      src.emit("e", { n: "x" });
-      await until(() => sub.getSnapshot().rejected === 1, "the rejection");
-      expect(src.listCalls).toBe(lists);
-    });
-
-    it("follows list_changed: the new schema applies to the next event", async () => {
-      const { client, server, src, open, announce } = await setup();
-      const sub = open({ mode });
-      await live(sub);
-      server.spec.events!.types = [type({ payloadSchema: { type: "object", required: ["m"] } })];
-      announce();
-      await until(() => client.cache.isStale({ kind: "eventList", server: "s" }) || src.listCalls > 1, "the change to arrive");
-      src.emit("e", { n: 1 });
-      await until(() => sub.getSnapshot().rejected === 1, "the rejection under the new schema");
-      src.emit("e", { m: 1 });
-      await until(() => sub.getSnapshot().delivered === 1, "the event of the new schema");
-    });
-
-    it("a payloadSchema that cannot be used ends the subscription before anything is consumed", async () => {
-      for (const payloadSchema of [{ type: "nonsense" }, { $async: true, type: "object" }, { $ref: "https://example.com/elsewhere.json" }]) {
-        const { src, open } = await setup(type({ payloadSchema }));
-        const sub = open({ mode });
-        await sub.done;
-        expect(sub.getSnapshot()).toMatchObject({ status: "error", error: { code: -32026, data: { feature: "payloadSchema" } } });
-        expect(sub.getSnapshot().error!.message).toMatch(/validatePayload: false/);
-        expect(src.polls.length + src.streams.length).toBe(0);
-        await live(open({ mode, validatePayload: false }));
-      }
-    });
-  });
-}
-
-describe("payloadSchema across servers", () => {
-  it("two servers using the same $id each get their own schema", async () => {
-    const $id = "https://example.com/event.json";
-    const a = await setup(type({ payloadSchema: { $id, type: "object", required: ["a"] } }));
-    const b = await setup(type({ payloadSchema: { $id, type: "object", required: ["b"] } }));
-    const [sa, sb] = [a.open(), b.open()];
-    await Promise.all([live(sa), live(sb)]);
-    a.src.emit("e", { a: 1 });
-    b.src.emit("e", { b: 1 });
-    await until(() => sa.getSnapshot().delivered === 1 && sb.getSnapshot().delivered === 1, "both events");
-    b.src.emit("e", { a: 1 });
-    await until(() => sb.getSnapshot().rejected === 1, "b's own schema to reject");
-  });
-});
 
 describe("a poll server that sends rubbish", () => {
   it("bad entries are rejected one by one; they neither block the cursor nor cost the good ones", async () => {
@@ -172,14 +69,13 @@ describe("a poll server that sends rubbish", () => {
     );
     const sub = open({ cursor: "a" });
     await until(() => src.polls.length > 3, "later polls");
-    expect(ns(sub)).toEqual([2, 4]);
-    expect(sub.getSnapshot()).toMatchObject({ status: "live", cursor: "b", rejected: 5 });
-    expect(sub.getSnapshot().rejections.map((r) => [r.reason, r.eventId])).toEqual([
-      ["malformed", undefined],
-      ["malformed", undefined],
-      ["malformed", "x"],
-      ["malformed", "evt_1"],
-      ["name", "evt_3"],
+    expect(ns(sub)).toEqual([2, 3, 4]);
+    expect(sub.getSnapshot()).toMatchObject({ status: "live", cursor: "b", rejected: 4 });
+    expect(sub.getSnapshot().rejections.map((r) => [r.message, r.eventId])).toEqual([
+      ["not an object", undefined],
+      ["not an object", undefined],
+      ["missing or of the wrong type: name, timestamp, data", "x"],
+      ["missing or of the wrong type: data", "evt_1"],
     ]);
     expect(src.polls.filter((p) => p.cursor === "a")).toHaveLength(1);
   });
@@ -192,9 +88,31 @@ describe("a poll server that sends rubbish", () => {
     expect(src.polls.slice(0, 4).map((p) => p.cursor)).toEqual(["a", "a", "a", "a"]);
   });
 
+  it("a rejection says nothing the server sent but the id, and a repeated one counts once", async () => {
+    const { src, open, answer } = await setup();
+    const bad = occurrence(1, { timestamp: 5, _meta: "secret-meta", data: ["secret-value"], "secret-key": { a: 1 } });
+    answer(() => ({ events: [bad], cursor: "a", nextPollMs: 0 }));
+    const got: unknown[] = [];
+    const sub = open({ cursor: "a", onRejected: (r) => got.push(r) });
+    await until(() => src.polls.length > 5, "several polls");
+    expect(got).toEqual([{ at: expect.any(Number), eventId: "evt_1", reason: "malformed", message: "missing or of the wrong type: timestamp, data, _meta" }]);
+    expect(sub.getSnapshot().rejected).toBe(1);
+  });
+
+  it("data that does not follow payloadSchema, or an unusable payloadSchema, is delivered as it is", async () => {
+    for (const payloadSchema of [NUMBER, { type: "nonsense" }, { $schema: "http://json-schema.org/draft-04/schema#" }]) {
+      const { src, open } = await setup(type({ payloadSchema }));
+      const sub = open();
+      await live(sub);
+      src.emit("e", { n: "x" });
+      await until(() => ns(sub).length === 1, "the event");
+      expect(sub.getSnapshot().rejected).toBe(0);
+    }
+  });
+
   it("gaps and rejections stay bounded; the counters do not", async () => {
     const { open, answer } = await setup();
-    answer((_c, i) => ({ events: [occurrence(i, { data: {} })], cursor: `c${i}`, truncated: true, hasMore: i < 250 }));
+    answer((_c, i) => ({ events: [occurrence(i, { data: "x" })], cursor: `c${i}`, truncated: true, hasMore: i < 250 }));
     const sub = open({ cursor: "a", pollFloorMs: 1, maxBuffer: 5 });
     await until(() => sub.getSnapshot().rejected >= 200, "200 rejections");
     expect(sub.getSnapshot().rejections).toHaveLength(100);
@@ -290,6 +208,27 @@ describe("callbacks and unsubscribe", () => {
     expect(cursors).toEqual([]);
   });
 
+  it("closing in onEvent for the last event of a batch still hands out its cursor: taking one event at a time gets on", async () => {
+    const { src, open } = await setup();
+    for (const n of [1, 2, 3]) src.emit("e", { n });
+    let cursor: string | null = "c0";
+    const seen: unknown[] = [];
+    for (let i = 0; i < 3; i++) {
+      const sub = open({
+        cursor,
+        maxEvents: 1,
+        onEvent: (e) => {
+          seen.push(e.data.n);
+          sub.close();
+        },
+        onCursor: (c) => (cursor = c),
+      });
+      await sub.done;
+    }
+    expect(seen).toEqual([1, 2, 3]);
+    expect(cursor).toBe("c3");
+  });
+
   it("an ended subscription lets go of a long-lived abort signal", async () => {
     const { open } = await setup();
     const ac = new AbortController();
@@ -316,7 +255,7 @@ describe.skipIf(!hasSdk)("push", () => {
     expect(sub.getSnapshot().delivered).toBe(0);
   });
 
-  it("the SDK's own server over Streamable HTTP: one event type by poll and by push, payloads checked", async () => {
+  it("the SDK's own server over Streamable HTTP: one event type by poll and by push", async () => {
     const { EventsExtension } = (await import(/* @vite-ignore */ SERVER_EVENTS)) as {
       EventsExtension: new () => { registerEvent(name: string, def: unknown): { emit(e: unknown): Promise<void> } };
     };

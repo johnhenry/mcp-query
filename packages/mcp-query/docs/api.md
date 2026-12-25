@@ -450,7 +450,7 @@ const sub = client.events("ops", "incident.created", { severity: "P1" }, {
   cursor: loadSavedCursor(),                        // resume point you persisted (null/absent = from now)
   onEvent: (e) => triage(e),                        // each new event, in order, deduped on eventId
   onGap: (g) => refetchAuthoritativeState(),        // the server reported truncated: true
-  onRejected: (r) => report(r),                     // an event kept back: malformed, or not what payloadSchema says
+  onRejected: (r) => report(r),                     // a malformed event, which is not delivered
   onCursor: (c) => saveCursor(c),                   // persist durably to resume after a restart
 });
 sub.subscribe(() => render(sub.getSnapshot()));     // useSyncExternalStore-shaped
@@ -472,15 +472,12 @@ sub.close();
   (default 1000, the spec's), and immediately again while the server says `hasMore`. The floor applies to
   `hasMore` too once it brings neither events nor a new cursor, or 100 polls in a row without an event. A server
   that sends no `nextPollMs` gets `fallbackPollMs` (client-chosen, default 5000).
-- **Payload checks.** Each event's `data` is checked against the event type's `payloadSchema` (with the SDK's
-  own JSON Schema engine) as the server sent it, before interceptors see it, so a redactor may change it freely.
-  An event that does not match, is malformed, or carries another type's name is not delivered: it is counted in
-  `snapshot.rejected`, listed in `snapshot.rejections` (`{ at, eventId?, reason, message }`, never the payload) and
-  passed to `onRejected`. The events around it arrive and the cursor moves on. Before an event is rejected for
-  its schema the type is read again (at most once a minute), in case the schema has grown; a type without replay
-  loses the poll that found out. A `payloadSchema` that cannot be used ends the subscription with `Unsupported`
-  before anything is consumed. `validatePayload: false` turns the schema check off. On a push stream the SDK itself
-  drops a malformed notification and reports it to its own `onerror`, so it is not in `rejections`.
+- **Malformed events.** An entry of a poll that is not an event (`eventId`, `name`, `timestamp` or `data` missing or of
+  the wrong type) is not delivered: it is counted in `snapshot.rejected`, listed in `snapshot.rejections`
+  (`{ at, eventId?, reason, message }`, never what the server sent) and passed to `onRejected`. The events around it
+  arrive and the cursor moves on. On a push stream the SDK itself drops a malformed notification and reports it to its
+  own `onerror`, so it is not in `rejections`. `data` is **not** checked against `payloadSchema`: validate it in
+  `onEvent` if you depend on its shape.
 - **Cursor and resume.** The cursor is opaque. It advances on every poll, empty ones included. After a
   failed poll or a reconnect the subscription resumes from the last cursor, so nothing emitted during
   the outage is lost on a durable upstream. `maxAgeMs` bounds replay on resume. A type with no replay
@@ -492,9 +489,11 @@ sub.close();
   authoritative state with tools if it matters.
 - **Schema changes.** `Unsupported` with `reason: "schema_changed"` makes the subscription read the type again and
   go on. If the server refuses the old cursor as well, it starts from now and reports a gap with `cursor: null`.
-- **Callback order.** For one batch: `onGap`, `onEvent` per event, `onRejected`, then `onCursor`. A cursor you saved
-  covers only events your handler has returned from. If a callback closes the subscription, the rest of the
-  batch is not handed out and neither is its cursor.
+- **Callback order.** For one batch: `onGap`, `onEvent` per event, `onRejected`, then `onCursor`. A cursor `onCursor`
+  gave you covers only events that `onEvent` was called for; one whose handler threw (it is logged) counts as handed
+  out and is not repeated. If a callback closes the subscription, the rest of the batch is not handed out and neither
+  is its cursor; closing in the last event's `onEvent` still gets the cursor. `getSnapshot().cursor` has already moved
+  past the whole batch by then, so persist from `onCursor` if you close inside one.
 - **Bounded memory.** The snapshot keeps the newest `maxBuffer` events, 100 gaps and 100 rejections; `delivered`,
   `rejected` and `truncated` cover the whole life of the subscription.
 - **Dedupe.** On `eventId`, within one subscription (a window of `dedupeWindow`, default 2000). A new
