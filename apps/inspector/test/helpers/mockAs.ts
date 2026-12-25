@@ -16,12 +16,16 @@ export interface MockAsOptions {
   issSupported?: boolean;
   /** Issuer string in the metadata document. Default: the server's own origin. */
   issuer?: string;
+  /** Ignore DPoP proofs and always issue `token_type: "Bearer"`, as a server without DPoP support does. */
+  bearerOnly?: boolean;
 }
 
 export interface Recorded {
   registrations: Record<string, unknown>[];
   authorizeQueries: URLSearchParams[];
   tokenRequests: { body: URLSearchParams; headers: IncomingMessage["headers"]; dpop?: { valid: boolean; htm?: string; htu?: string; jkt?: string } }[];
+  /** Requests to the MCP endpoint itself. */
+  mcpRequests: { authorization?: string; dpop?: ReturnType<typeof checkDpopProof> }[];
 }
 
 const b64u = (s: string) => Buffer.from(s, "base64url");
@@ -77,7 +81,7 @@ const json = (res: ServerResponse, status: number, body: unknown, headers: Recor
 };
 
 export async function startMockAs(opts: MockAsOptions = {}): Promise<MockAs> {
-  const rec: Recorded = { registrations: [], authorizeQueries: [], tokenRequests: [] };
+  const rec: Recorded = { registrations: [], authorizeQueries: [], tokenRequests: [], mcpRequests: [] };
   const as = await listen(async (req, res, origin) => {
     const url = new URL(req.url ?? "/", origin);
     if (req.method === "OPTIONS") return void res.writeHead(204, CORS).end();
@@ -117,7 +121,7 @@ export async function startMockAs(opts: MockAsOptions = {}): Promise<MockAs> {
       const dpopHeader = req.headers.dpop as string | undefined;
       const dpop = dpopHeader ? checkDpopProof(dpopHeader) : undefined;
       rec.tokenRequests.push({ body, headers: req.headers, ...(dpop ? { dpop } : {}) });
-      return json(res, 200, { access_token: `at-${rec.tokenRequests.length}`, token_type: dpop ? "DPoP" : "Bearer", expires_in: 3600, refresh_token: "rt-1" });
+      return json(res, 200, { access_token: `at-${rec.tokenRequests.length}`, token_type: dpop && !opts.bearerOnly ? "DPoP" : "Bearer", expires_in: 3600, refresh_token: "rt-1" });
     }
     res.writeHead(404).end();
   });
@@ -127,6 +131,7 @@ export async function startMockAs(opts: MockAsOptions = {}): Promise<MockAs> {
     if (url.pathname === "/.well-known/oauth-protected-resource/mcp" || url.pathname === "/.well-known/oauth-protected-resource") {
       return json(res, 200, { resource: `${origin}/mcp`, authorization_servers: [as.origin] });
     }
+    rec.mcpRequests.push({ authorization: req.headers.authorization, ...(req.headers.dpop ? { dpop: checkDpopProof(req.headers.dpop as string) } : {}) });
     res.writeHead(401, { "www-authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`, "content-type": "application/json", ...CORS });
     res.end(JSON.stringify({ error: "unauthorized" }));
   });

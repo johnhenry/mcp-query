@@ -9,9 +9,13 @@
 // additionally refuses to offer the document when it is switched off, when this page's
 // redirect URI is not one the document lists, or when the document cannot be fetched or is
 // inconsistent — and records why, so the OAuth debugger can say which path was taken and why.
+//
+// DPoP (RFC 9449) is opt-in per server. The signing key is non-extractable and lives in IndexedDB
+// (dpopKeys.ts), so it outlives the redirect; it is deleted together with the tokens bound to it.
 
 import { instrumentAuthProvider, type AuthStep } from "@johnhenry/mcp-query";
-import type { OAuthClientProvider, StoredOAuthClientInformation, StoredOAuthTokens } from "@modelcontextprotocol/client";
+import type { DpopSession, OAuthClientProvider, StoredOAuthClientInformation, StoredOAuthTokens } from "@modelcontextprotocol/client";
+import { deleteDpopKey, dpopSupported, openDpopSession } from "./dpopKeys.js";
 
 /**
  * The inspector's own Client ID Metadata Document (it is a browser app with a different
@@ -60,6 +64,8 @@ export interface BrowserOAuthOptions {
   fetch?: typeof fetch;
   /** Called with a note for the debugger (wired to `authNote` by the store). */
   onNote?: (member: string, detail?: unknown) => void;
+  /** Ask for tokens bound to a key held by this browser (DPoP). Default off. */
+  dpop?: boolean;
 }
 
 function viteEnv(): string | undefined {
@@ -75,10 +81,19 @@ export class BrowserOAuthProvider implements OAuthClientProvider {
   private cimdOffer: CimdOffer;
   private readonly fetchImpl: typeof fetch;
   private readonly onNote?: (member: string, detail?: unknown) => void;
+  private dpopSession?: Promise<DpopSession>;
+  /** Settles when the last key deletion has, so a new key is never removed by an older request. */
+  private keyDeleted: Promise<void> = Promise.resolve();
+  /** Present only when DPoP is on: the SDK turns DPoP on for any provider that has this member. */
+  dpop?: () => Promise<DpopSession>;
 
   constructor(private serverName: string, opts: BrowserOAuthOptions = {}) {
     this.fetchImpl = opts.fetch ?? ((...a) => fetch(...a));
     this.onNote = opts.onNote;
+    if (opts.dpop) {
+      if (!dpopSupported) throw new Error("DPoP needs @modelcontextprotocol/client 2.1.0 or newer");
+      this.dpop = () => this.loadDpopSession();
+    }
     try {
       this.cimdUrl = resolveClientMetadataUrl(opts.clientMetadataUrl, viteEnv());
       this.cimdOffer = this.cimdUrl
@@ -91,6 +106,27 @@ export class BrowserOAuthProvider implements OAuthClientProvider {
   }
   private k(s: string): string {
     return `mcp-oauth:${this.serverName}:${s}`;
+  }
+
+  /** One session per provider: it also remembers the nonces servers hand out. */
+  private loadDpopSession(): Promise<DpopSession> {
+    if (!this.dpopSession) {
+      const session = this.keyDeleted.then(() => openDpopSession(this.serverName));
+      this.dpopSession = session;
+      session.catch(() => { if (this.dpopSession === session) this.dpopSession = undefined; }); // let the next request retry
+    }
+    return this.dpopSession;
+  }
+
+  /**
+   * Tokens issued under the other setting do not fit this one (a bound token cannot be sent without
+   * its key, and an unbound one would make "DPoP on" untrue), so changing the setting drops them.
+   */
+  private async applyDpopSetting(): Promise<void> {
+    const now = this.dpop ? "on" : "off";
+    if ((sessionStorage.getItem(this.k("dpop")) ?? "off") === now) return;
+    await this.invalidateCredentials("tokens");
+    sessionStorage.setItem(this.k("dpop"), now);
   }
 
   get redirectUrl(): string {
@@ -126,9 +162,10 @@ export class BrowserOAuthProvider implements OAuthClientProvider {
   /**
    * Check the metadata document before the flow starts: reachable, JSON, its `client_id` is its
    * own URL, and it lists this page's redirect URI. Any failure → not offered → DCR.
-   * Records the outcome as a `clientMetadataUrl` note.
+   * Records the outcome as a `clientMetadataUrl` note. Also applies a changed DPoP setting.
    */
   async prepare(): Promise<CimdOffer> {
+    await this.applyDpopSetting();
     const url = this.cimdUrl;
     if (!url) return this.finish(this.cimdOffer);
     const no = (reason: string): CimdOffer => this.finish({ offered: false, url, reason });
@@ -192,6 +229,8 @@ export class BrowserOAuthProvider implements OAuthClientProvider {
   }
   saveTokens(tokens: StoredOAuthTokens, ctx?: Issuer): void {
     this.write("tokens", tokens, ctx);
+    // The server decides: one without DPoP support answers with an ordinary bearer token.
+    if (this.dpop) this.onNote?.("tokenType", { bound: tokens.token_type?.toLowerCase() === "dpop" });
   }
 
   // SEP-2352 callback-leg binding: the SDK records discovery before redirecting and compares the
@@ -217,7 +256,7 @@ export class BrowserOAuthProvider implements OAuthClientProvider {
     return v;
   }
 
-  invalidateCredentials(scope: Scope): void {
+  async invalidateCredentials(scope: Scope): Promise<void> {
     const drop = (parts: string[]) => {
       for (const key of Object.keys(sessionStorage)) {
         if (parts.some((p) => key === this.k(p) || key.startsWith(this.k(`${p}@`)))) sessionStorage.removeItem(key);
@@ -231,6 +270,14 @@ export class BrowserOAuthProvider implements OAuthClientProvider {
       discovery: ["discovery"],
     };
     drop(map[scope] ?? []);
+    // The key is worth nothing without the tokens bound to it. IndexedDB is not touched unless DPoP
+    // is, or was, on for this server.
+    if ((scope === "all" || scope === "tokens") && (this.dpop || sessionStorage.getItem(this.k("dpop")) === "on")) {
+      this.dpopSession = undefined;
+      const deletion = this.keyDeleted.then(() => deleteDpopKey(this.serverName));
+      this.keyDeleted = deletion.catch(() => {});
+      await deletion;
+    }
   }
 }
 

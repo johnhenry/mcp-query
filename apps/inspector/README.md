@@ -190,8 +190,14 @@ browser through `BrowserOAuthProvider` (`src/lib/oauth.ts`), recorded by `instru
   summary shows pass or fail with the expected and received issuer; a failed check never redeems the
   code. (On the SDK 2.0.0 floor, which does not validate `iss`, the callback leg passes the code alone and
   the stepper records that the check did not run.) Credentials are stored per issuer.
-- **DPoP** is shown as on (with the key thumbprint, never the key) when a provider records it; the
-  browser provider does not enable DPoP, so it shows off.
+- **DPoP (RFC 9449)** is off by default. Tick **DPoP** next to **direct (browser OAuth)** when adding a
+  server to ask for tokens bound to a key held by this browser. The key pair is generated
+  non-extractable and kept in IndexedDB (`src/lib/dpopKeys.ts`), one per server name, so it survives the
+  redirect; it is deleted whenever the tokens are cleared (**clear credentials**, **re-authorize**, or a
+  token the server rejects). Changing the setting for a server drops its stored tokens. The summary shows
+  the key's thumbprint, never the key, and says so when the authorization server ignored the proof and
+  issued an ordinary bearer token. The resource server must allow the `DPoP` request header, and expose
+  `DPoP-Nonce` if it uses nonces, via CORS. Needs `@modelcontextprotocol/client` 2.1.0 or newer.
 - Anything secret (tokens, PKCE verifier, client secrets) is masked in the timeline as before. The step
   log is kept in `sessionStorage` so it survives the redirect to the authorization server.
 

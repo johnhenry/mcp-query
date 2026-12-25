@@ -27,6 +27,7 @@
     "@modelcontextprotocol/server": "^2.0.0",
     "@types/ws": "^8.5.13",
     "concurrently": "^9.1.0",
+    "fake-indexeddb": "^6.2.9",
     "happy-dom": "^21.0.4",
     "tsx": "^4.22.4",
     "typescript": "^5.9.3",

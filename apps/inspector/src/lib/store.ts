@@ -56,11 +56,12 @@ export type InstrumentedAuth = OAuthClientProvider & {
 export const authProviders = new Map<string, InstrumentedAuth>();
 const PENDING = "mcp-pending-auth";
 
-function instrumentedProvider(name: string): InstrumentedAuth {
+function instrumentedProvider(spec: SavedServer): InstrumentedAuth {
+  const name = spec.name;
   const provider = createInstrumentedProvider(name, (step) => {
     appendStep(name, step); // survives the redirect to the authorization server
     hub.emit({ type: "auth", member: `${name}.${step.member}`, phase: step.phase, detail: step.detail });
-  }) as unknown as InstrumentedAuth;
+  }, { dpop: spec.dpop === true }) as unknown as InstrumentedAuth;
   authProviders.set(name, provider);
   return provider;
 }
@@ -78,7 +79,7 @@ function directTransport(spec: SavedServer, provider: OAuthClientProvider): () =
 export async function connectServer(s: SavedServer): Promise<void> {
   sessionStorage.setItem(`mcp-spec:${s.name}`, JSON.stringify(s)); // for re-auth / resume
   if (s.direct && (s.transport === "http" || s.transport === "sse")) {
-    const provider = instrumentedProvider(s.name);
+    const provider = instrumentedProvider(s);
     await provider.prepare?.(); // decide CIMD vs DCR (and record why) before the SDK runs
     const make = directTransport(s, provider);
     sessionStorage.setItem(PENDING, JSON.stringify(s)); // survive the auth redirect
@@ -97,7 +98,7 @@ export async function resumeIfAuthCallback(): Promise<void> {
   const pending = sessionStorage.getItem(PENDING);
   if (!code || !pending) return;
   const spec = JSON.parse(pending) as SavedServer;
-  const provider = instrumentedProvider(spec.name);
+  const provider = instrumentedProvider(spec);
   await provider.prepare?.(); // so the stored client is still recognised as CIMD (its id is the document URL)
   const make = directTransport(spec, provider);
   try {
@@ -118,8 +119,8 @@ export async function resumeIfAuthCallback(): Promise<void> {
 /** Force a fresh OAuth flow for a server (clears tokens, reconnects). */
 export async function reauthServer(name: string): Promise<void> {
   const spec = JSON.parse(sessionStorage.getItem(`mcp-spec:${name}`) ?? "null") as SavedServer | null;
-  authProviders.get(name)?.invalidateCredentials?.("tokens");
-  authProviders.get(name)?.invalidateCredentials?.("discovery"); // show a fresh discovery in the stepper
+  await authProviders.get(name)?.invalidateCredentials?.("tokens");
+  await authProviders.get(name)?.invalidateCredentials?.("discovery"); // show a fresh discovery in the stepper
   clearSteps(name); // a re-authorization starts a fresh step log
   await client.removeServer(name).catch(() => {});
   if (spec) await connectServer(spec);

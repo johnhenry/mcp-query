@@ -54,6 +54,8 @@ export interface IssuerView {
 }
 export interface DpopView {
   enabled: boolean;
+  /** Whether the server bound the token to the key; undefined until a token has been issued. */
+  bound?: boolean;
   thumbprint?: string;
   alg?: string;
   detail: string;
@@ -137,9 +139,19 @@ export function summarizeAuth(steps: readonly AuthStep[]): AuthView {
   // --- DPoP ---
   const dp = last(steps, (s) => s.member === "dpop" && !!obj(s.detail).thumbprint);
   const dpD = obj(dp?.detail);
+  const issued = last(steps, (s) => s.member === "tokenType");
+  const bound = issued ? obj(issued.detail).bound === true : undefined;
   const dpop: DpopView = dp
-    ? { enabled: true, thumbprint: str(dpD.thumbprint), alg: str(dpD.alg), detail: "Tokens are bound to this key (key thumbprint shown; the key itself is never recorded)." }
-    : { enabled: false, detail: "Off: this provider does not send DPoP proofs, so tokens are ordinary bearer tokens." };
+    ? {
+        enabled: true,
+        bound,
+        thumbprint: str(dpD.thumbprint),
+        alg: str(dpD.alg),
+        detail: bound === false
+          ? "Proofs were sent, but the authorization server issued an ordinary bearer token: it is not bound to this key."
+          : "Tokens are bound to this key (key thumbprint shown; the key itself is never recorded).",
+      }
+    : { enabled: false, detail: "Off: no DPoP proofs are sent, so tokens are ordinary bearer tokens. Turn it on when connecting the server." };
 
   return { registration, issuer, dpop };
 }
@@ -162,6 +174,7 @@ const LABELS: Record<string, string> = {
   tokens: "Tokens read (values hidden)",
   invalidateCredentials: "Credentials cleared",
   dpop: "DPoP key",
+  tokenType: "Token bound to the DPoP key?",
   state: "State value generated",
 };
 export function labelFor(member: string): string {
