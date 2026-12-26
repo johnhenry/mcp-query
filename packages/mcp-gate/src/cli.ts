@@ -49,7 +49,7 @@ export async function run(argv: string[] = process.argv.slice(2)): Promise<void>
 }
 
 // Compare realpaths, not raw import.meta.url/process.argv[1] strings: an npm
-// bin (node_modules/.bin/mcp-gate, what `npx mcp-gate` / a global install
+// bin (node_modules/.bin/mcp-gate, what `npx @johnhenry/mcp-gate` / a global install
 // actually runs) is a symlink, so the two would otherwise never match and
 // this file would silently no-op for every real install.
 function isEntryPoint(): boolean {

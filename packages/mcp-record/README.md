@@ -42,7 +42,7 @@ CLI's connector) and the official MCP SDK are regular dependencies and install w
 
 ```bash
 # 1. Record: capture the capability surface + the real results of specific calls
-npx mcp-record record \
+npx @johnhenry/mcp-record record \
   --command npx --args "-y @modelcontextprotocol/server-everything" \
   --out everything.tape.json \
   --call 'echo:{"message":"hello"}' \
@@ -50,10 +50,10 @@ npx mcp-record record \
 
 # 2. Replay: serve the cassette as an offline MCP server over stdio
 #    (a 2026-07-28 cassette is served to a modern client; a 2025-era one with `initialize`)
-npx mcp-record replay --cassette everything.tape.json
+npx @johnhenry/mcp-record replay --cassette everything.tape.json
 
 # 3. Inspect: summarize a cassette and verify its integrity hash
-npx mcp-record inspect everything.tape.json
+npx @johnhenry/mcp-record inspect everything.tape.json
 ```
 
 `record` always captures the listings (`tools/list`, `resources/list`,
@@ -73,7 +73,7 @@ Drop the replay server into an MCP host (CI, a demo) exactly where the real one 
 ```jsonc
 { "mcpServers": { "everything": {
   "command": "npx",
-  "args": ["mcp-record", "replay", "--cassette", "everything.tape.json"]
+  "args": ["@johnhenry/mcp-record", "replay", "--cassette", "everything.tape.json"]
 }}}
 ```
 

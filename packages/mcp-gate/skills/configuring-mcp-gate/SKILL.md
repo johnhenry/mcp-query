@@ -6,7 +6,7 @@ description: Use when writing or reviewing the config module for an mcp-gate, th
 # Configuring an mcp-gate
 
 A gate is configured by a `.ts` or `.js` module that default-exports a `GateConfig`. Run it with
-`npx mcp-gate ./gate.config.ts` (serves the governed endpoint on stdio), or call `createGate(config)`
+`npx @johnhenry/mcp-gate ./gate.config.ts` (serves the governed endpoint on stdio), or call `createGate(config)`
 from `@johnhenry/mcp-gate` to embed it. The config is validated before anything connects.
 
 Never put credentials in the config file itself; read them from the environment of the process
