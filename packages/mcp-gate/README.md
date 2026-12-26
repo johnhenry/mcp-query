@@ -37,7 +37,7 @@ plays for HTTP services.
 
 ```bash
 npm install @johnhenry/mcp-gate
-npx mcp-gate ./gate.config.ts   # serve a gate defined by a config module, over stdio
+npx @johnhenry/mcp-gate ./gate.config.ts   # serve a gate defined by a config module, over stdio
 ```
 
 Wire it into an MCP host (e.g. Claude Desktop) in place of the raw upstream:
@@ -47,7 +47,7 @@ Wire it into an MCP host (e.g. Claude Desktop) in place of the raw upstream:
   "mcpServers": {
     "everything": {
       "command": "npx",
-      "args": ["mcp-gate", "./gate.config.ts"]
+      "args": ["@johnhenry/mcp-gate", "./gate.config.ts"]
     }
   }
 }

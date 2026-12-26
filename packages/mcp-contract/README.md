@@ -42,24 +42,24 @@ install with it.
 
 ```bash
 # 1. Pin the surface (commit mcp.contract.json to your repo)
-npx mcp-contract snapshot \
+npx @johnhenry/mcp-contract snapshot \
   --command npx --args "-y @modelcontextprotocol/server-everything" \
   --out mcp.contract.json
 
 # 2. In CI: fail the build if the live server drifted in a breaking way
-npx mcp-contract verify \
+npx @johnhenry/mcp-contract verify \
   --contract mcp.contract.json \
   --command npx --args "-y @modelcontextprotocol/server-everything"
 #   -> exits 1 on any BREAKING change, 0 otherwise
 
 # 3. Human-readable diff between two pinned snapshots
-npx mcp-contract diff old.contract.json new.contract.json
+npx @johnhenry/mcp-contract diff old.contract.json new.contract.json
 
 # 4. Serve the contracted surface as a mock MCP server over stdio (for consumer tests)
-npx mcp-contract mock --contract mcp.contract.json
+npx @johnhenry/mcp-contract mock --contract mcp.contract.json
 
 # 5. OAuth-protected hosted server: authorize once (see below)
-npx mcp-contract auth --url https://host/mcp
+npx @johnhenry/mcp-contract auth --url https://host/mcp
 ```
 
 `mcp-contract --help` prints the full usage.
@@ -72,8 +72,8 @@ during `snapshot` and pins its identity and remotes (name, and each remote's typ
 `verify` / `diff` that is also given `--card` reports a changed endpoint or a dropped protocol version as drift.
 
 ```bash
-npx mcp-contract snapshot --url https://host/mcp --card auto --out mcp.contract.json   # <url>/server-card
-npx mcp-contract snapshot --command … --card https://host/.well-known/…/card            # a stdio server: name the card
+npx @johnhenry/mcp-contract snapshot --url https://host/mcp --card auto --out mcp.contract.json   # <url>/server-card
+npx @johnhenry/mcp-contract snapshot --command … --card https://host/.well-known/…/card            # a stdio server: name the card
 ```
 
 From code: `cardForContract(card, url)` reduces a parsed card (for example from `fetchServerCard` in
