@@ -9,7 +9,7 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "
 import { useVersioned } from "@johnhenry/agent-query-core/react";
 import { useMCPClient } from "./provider.js";
 import { argsHash, type CacheKey } from "../core/keys.js";
-import type { EventGap, EventSubscription, EventsOpts, EventsSnapshot, ServerEventType } from "../core/events.js";
+import type { EventGap, EventRejection, EventSubscription, EventsOpts, EventsSnapshot, ServerEventType } from "../core/events.js";
 import type { EventOccurrence } from "../core/eventsExt.js";
 import { MCPError } from "../core/types.js";
 
@@ -104,13 +104,15 @@ export function useEventTypes(server?: string, opts: UseEventTypesOptions = {}):
   };
 }
 
-export interface UseEventsOptions extends Omit<EventsOpts, "onEvent" | "onGap" | "onCursor" | "signal"> {
+export interface UseEventsOptions extends Omit<EventsOpts, "onEvent" | "onGap" | "onRejected" | "onCursor" | "signal"> {
   /** Do not subscribe. */
   skip?: boolean;
   /** Called for each new (deduped) event. Read through a ref: changing it does not resubscribe. */
   onEvent?: (event: EventOccurrence) => void;
   /** Called when the server reports a gap (`truncated: true`). */
   onGap?: (gap: EventGap) => void;
+  /** Called for each malformed event a poll returned; it is not delivered. */
+  onRejected?: (rejection: EventRejection) => void;
   /** Called when the resume cursor changes: persist it to resume after a reload. */
   onCursor?: (cursor: string | null) => void;
 }
@@ -124,6 +126,8 @@ export interface UseEventsResult {
   /** Gaps the server reported (`truncated: true`); nothing here is silent. */
   gaps: readonly EventGap[];
   truncated: boolean;
+  /** Malformed events, which were not delivered (newest 100, without their content). */
+  rejections: readonly EventRejection[];
   error?: MCPError;
   /** True while a poll has succeeded (or the stream opened) and the subscription is running. */
   isLive: boolean;
@@ -137,6 +141,7 @@ export interface UseEventsResult {
 const NOOP_SUBSCRIBE = () => () => {};
 const NO_EVENTS: readonly EventOccurrence[] = [];
 const NO_GAPS: readonly EventGap[] = [];
+const NO_REJECTIONS: readonly EventRejection[] = [];
 
 /**
  * Subscribe to one event type for the life of the component. `input` is the subscription
@@ -151,8 +156,8 @@ export function useEvents(
   const client = useMCPClient();
   const [sub, setSub] = useState<EventSubscription | undefined>();
   const [startError, setStartError] = useState<MCPError | undefined>();
-  const cbs = useRef({ onEvent: opts.onEvent, onGap: opts.onGap, onCursor: opts.onCursor });
-  cbs.current = { onEvent: opts.onEvent, onGap: opts.onGap, onCursor: opts.onCursor };
+  const cbs = useRef({ onEvent: opts.onEvent, onGap: opts.onGap, onRejected: opts.onRejected, onCursor: opts.onCursor });
+  cbs.current = { onEvent: opts.onEvent, onGap: opts.onGap, onRejected: opts.onRejected, onCursor: opts.onCursor };
   const optsRef = useRef(opts);
   optsRef.current = opts;
   const inputRef = useRef(input);
@@ -167,11 +172,12 @@ export function useEvents(
     }
     let s: EventSubscription | undefined;
     try {
-      const { skip: _skip, onEvent: _a, onGap: _b, onCursor: _c, ...rest } = optsRef.current;
+      const { skip: _skip, onEvent: _a, onGap: _b, onRejected: _d, onCursor: _c, ...rest } = optsRef.current;
       s = client.events(server, name, inputRef.current, {
         ...rest,
         onEvent: (e) => cbs.current.onEvent?.(e),
         onGap: (g) => cbs.current.onGap?.(g),
+        onRejected: (r) => cbs.current.onRejected?.(r),
         onCursor: (c) => cbs.current.onCursor?.(c),
       });
       setStartError(undefined);
@@ -197,6 +203,7 @@ export function useEvents(
     cursor: snapshot?.cursor ?? null,
     gaps: snapshot?.gaps ?? NO_GAPS,
     truncated: snapshot?.truncated ?? false,
+    rejections: snapshot?.rejections ?? NO_REJECTIONS,
     error: snapshot?.error ?? startError,
     isLive: snapshot?.status === "live",
     refresh: () => sub?.refresh(),

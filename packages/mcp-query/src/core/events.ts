@@ -5,7 +5,8 @@
 //   - `open()`   an {@link EventSubscription}: a poll loop over `events/poll` that resumes from the
 //                last cursor (also across a reconnect), honours the server's `nextPollMs` / `hasMore`
 //                (with a floor), dedupes on `eventId`, and reports `truncated: true` as an explicit
-//                gap in its snapshot instead of swallowing it. With `mode: "stream"` the same
+//                gap in its snapshot instead of swallowing it, and a malformed event as a
+//                rejection. With `mode: "stream"` the same
 //                subscription is fed by push (`events/stream`) through the MCP SDK's own Events
 //                runtime (SDK >= 2.6.0, opt-in via `MCPClientConfig.eventsSdk`, see eventsSdk.ts).
 //
@@ -23,9 +24,10 @@ import { cacheScope, cacheTtl, type ServerConnection } from "./connection.js";
 import {
   EVENTS_EXT,
   ListEventsResultSchema,
-  PollEventsResultSchema,
+  PollEventsEnvelopeSchema,
   TERMINAL_EVENT_CODES,
   EVENTS_ERROR,
+  EventOccurrenceSchema,
   type EventOccurrence,
   type EventType,
   type PollEventsResult,
@@ -75,9 +77,23 @@ export interface EventGap {
   at: number;
   /** The cursor the client supplied; events after it may have been skipped. */
   previousCursor: string | null;
-  /** The fresh cursor the server resumed from. `null` (push only): events of a type without replay may have been missed. */
+  /**
+   * The fresh cursor the server resumed from. `null`: there was nothing to resume from, because a push type has no
+   * replay or because the server refused the old cursor after changing the event type's schema.
+   */
   cursor: string | null;
   reason: "truncated";
+}
+
+/** An entry of a poll's `events` that is not an event and was not handed to the app. Carries nothing the server sent but the id. */
+export interface EventRejection {
+  /** `Date.now()` when it was rejected. */
+  at: number;
+  /** The event's id, when it had a usable one. */
+  eventId?: string;
+  reason: "malformed";
+  /** Which fields of the event are missing or have the wrong type. */
+  message: string;
 }
 
 export type EventsStatus =
@@ -101,12 +117,20 @@ export interface EventsSnapshot {
   events: readonly EventOccurrence[];
   /** Number of events delivered so far (not capped; `events.length` is). */
   delivered: number;
-  /** The resume position: persist it and pass it as `cursor` next time. `null` = none (no replay, or not yet known). */
+  /**
+   * The resume position: pass it as `cursor` next time. `null` = none (no replay, or not yet known). It covers every
+   * event taken in so far, also those of a batch that `close()` cut short: to resume without skipping those, persist
+   * what `onCursor` gave you instead.
+   */
   cursor: string | null;
-  /** Every `truncated: true` the server reported, oldest first. */
+  /** The gaps the server reported (`truncated: true`), oldest first, capped to the newest 100. */
   gaps: readonly EventGap[];
   /** True once any gap was reported. Re-read authoritative state with tools if it matters. */
   truncated: boolean;
+  /** Number of malformed events so far, which were not delivered (a repeated `eventId` counts once). */
+  rejected: number;
+  /** Those events, without their payload, oldest first, capped to the newest 100. */
+  rejections: readonly EventRejection[];
   /** The server's last suggested poll interval (ms). */
   nextPollMs?: number;
   /** `Date.now()` of the last successful poll; for push, of the stream opening or the last delivered event. */
@@ -141,11 +165,17 @@ export interface EventsOpts {
   dedupeWindow?: number;
   /** Backoff after a transient failure: `base * 2^n`, capped at `max` (ms). Default 500 / 30000. */
   retry?: { baseMs?: number; maxMs?: number };
-  /** Called for each new (deduped) event, in order. Throwing is caught and logged. */
+  /** Called for each new (deduped) event, in order, until the subscription is closed. Throwing is caught and logged. */
   onEvent?: (event: EventOccurrence) => void;
+  /** Called for each malformed event a poll returned. It is not delivered; the events around it are. */
+  onRejected?: (rejection: EventRejection) => void;
   /** Called when a poll reports `truncated: true`. */
   onGap?: (gap: EventGap) => void;
-  /** Called whenever the resume cursor changes: persist it durably to resume after a restart. */
+  /**
+   * Called whenever the resume cursor changes: persist it durably to resume after a restart. Called once
+   * `onEvent` was called for every event it covers (one that threw included), so a crash in between replays them; not
+   * called if the subscription was closed before that.
+   */
   onCursor?: (cursor: string | null) => void;
   /**
    * `partition` namespaces the type-listing cache; `meta` rides on every request's `_meta`
@@ -195,6 +225,14 @@ export interface EventsHost {
 type Cacheable = { ttlMs?: number; cacheScope?: "public" | "private" };
 
 const MAX_LIST_PAGES = 100;
+/** Gaps and rejections kept in a snapshot. */
+const MAX_REPORTS = 100;
+/** `setTimeout` fires at once for anything longer, which would turn a huge `nextPollMs` into a tight loop. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+/** Back-to-back `hasMore` polls that bring no event before the poll floor applies again. */
+const MAX_EMPTY_DRAINS = 100;
+/** How often an open stream's position is copied from the SDK (heartbeats move it between events). */
+const CURSOR_SYNC_MS = 1000;
 
 /** `AbortSignal` plus the `Mcp-Param-*` headers an `events/*` request owes its server (SEP-3415). */
 function requestOptions(signal: AbortSignal | undefined, inputSchema: unknown, args: unknown): { signal?: AbortSignal; headers?: Record<string, string> } | undefined {
@@ -393,6 +431,12 @@ abstract class BaseSubscription implements EventSubscription {
   protected readonly fallbackMs: number;
   private readonly maxBuffer: number;
   private readonly dedupeWindow: number;
+  /** Ids of malformed events already reported (same window as `seen`). */
+  private readonly seenRejected = new Set<string>();
+  /** `events/list` must be re-read before the next exchange. */
+  private typeStale = false;
+  /** Consecutive `schema_changed` answers. */
+  protected schemaChanges = 0;
   protected readonly retryBase: number;
   protected readonly retryMax: number;
 
@@ -424,10 +468,12 @@ abstract class BaseSubscription implements EventSubscription {
       cursor: this.cursor,
       gaps: [],
       truncated: false,
+      rejected: 0,
+      rejections: [],
     };
     if (opts.signal) {
       if (opts.signal.aborted) this.end("closed");
-      else opts.signal.addEventListener("abort", () => this.close(), { once: true });
+      else opts.signal.addEventListener("abort", () => this.close(), { once: true, signal: this.ac.signal });
     }
     this.done = this.ended ? Promise.resolve() : this.run();
   }
@@ -455,9 +501,12 @@ abstract class BaseSubscription implements EventSubscription {
       while (!this.ended) {
         let waitMs: number;
         try {
+          if (this.typeStale) await this.relist();
+          if (this.ended) break;
           waitMs = await this.step();
           this.failures = 0;
           this.relisted = false;
+          this.schemaChanges = 0;
         } catch (err) {
           if (this.ended) break;
           const e = err instanceof MCPError ? err : this.host.toError(err, this.server);
@@ -465,9 +514,22 @@ abstract class BaseSubscription implements EventSubscription {
           // Spec (SEP-3415): on HeaderMismatch re-read events/list, then retry with the headers the current inputSchema calls for.
           if (e.code === HEADER_MISMATCH && !this.relisted) {
             this.relisted = true;
-            const fresh = (await this.host.listTypes(this.server, { context: this.opts.context, force: true }).catch(() => [] as ServerEventType[])).find((t) => t.name === this.name);
-            if (fresh) this.inputSchema = fresh.inputSchema;
+            this.typeStale = true;
             continue;
+          }
+          // Spec: the type's schema changed in place. Re-read it and resubscribe; if the cursor itself is what the
+          // server refuses (it may encode the schema), start from now and say that events may be missing.
+          if (e.code === EVENTS_ERROR.Unsupported && (e.data as { reason?: unknown } | undefined)?.reason === "schema_changed" && this.schemaChanges < 2) {
+            if (this.schemaChanges++ === 0) {
+              this.typeStale = true;
+              continue;
+            }
+            if (this.cursor !== null) {
+              this.gap(null);
+              this.cursor = null;
+              this.patch({ cursor: null });
+              continue;
+            }
           }
           if (this.isTerminal(e)) {
             this.end("error", e);
@@ -510,8 +572,16 @@ abstract class BaseSubscription implements EventSubscription {
     }
   }
 
-  /** Take one batch: dedupe, buffer, advance the cursor, report a gap, call back. `sent` is the cursor it was asked from. */
-  protected ingest(res: PollEventsResult, sent: string | null): void {
+  /** Re-read the event type. If the listing fails, or no longer has it, keep what is known: the next exchange says what is wrong. */
+  private async relist(): Promise<void> {
+    this.typeStale = false;
+    const types = await this.host.listTypes(this.server, { context: this.opts.context, force: true }).catch(() => [] as ServerEventType[]);
+    const type = types.find((t) => t.name === this.name);
+    if (type) this.inputSchema = type.inputSchema;
+  }
+
+  /** Take one batch: dedupe, buffer, advance the cursor, report a gap, call back. `sent` is the cursor it was asked from. Returns the number of new events. */
+  protected ingest(res: PollEventsResult, sent: string | null, unread: readonly EventRejection[] = []): number {
     // Spec: an absent cursor is `null` (no replay): nothing to persist, always poll from now.
     const next = res.cursor ?? null;
     const fresh: EventOccurrence[] = [];
@@ -521,8 +591,12 @@ abstract class BaseSubscription implements EventSubscription {
       fresh.push(ev);
     }
     while (this.seen.size > this.dedupeWindow) this.seen.delete(this.seen.values().next().value as string);
+    const rejected = unread.filter(({ eventId: id }) => id === undefined || (!this.seenRejected.has(id) && this.seenRejected.add(id)));
+    while (this.seenRejected.size > this.dedupeWindow) this.seenRejected.delete(this.seenRejected.values().next().value as string);
 
-    const gaps = res.truncated === true ? [...this.snap.gaps, { at: Date.now(), previousCursor: sent, cursor: next, reason: "truncated" as const }] : this.snap.gaps;
+    // Spec: `truncated` means nothing for a type without replay (there is no position to have moved past).
+    const gap: EventGap | undefined =
+      res.truncated === true && (sent !== null || next !== null) ? { at: Date.now(), previousCursor: sent, cursor: next, reason: "truncated" } : undefined;
     const buffered = fresh.length ? [...this.snap.events, ...fresh].slice(-this.maxBuffer) : this.snap.events;
     this.cursor = next;
     this.patch({
@@ -530,21 +604,32 @@ abstract class BaseSubscription implements EventSubscription {
       events: buffered,
       delivered: this.snap.delivered + fresh.length,
       cursor: next,
-      gaps,
-      truncated: this.snap.truncated || res.truncated === true,
+      ...(gap ? { gaps: [...this.snap.gaps, gap].slice(-MAX_REPORTS), truncated: true } : {}),
+      ...(rejected.length
+        ? { rejected: this.snap.rejected + rejected.length, rejections: [...this.snap.rejections, ...rejected].slice(-MAX_REPORTS) }
+        : {}),
       nextPollMs: res.nextPollMs,
       lastPollAt: Date.now(),
       error: undefined,
     });
-    if (next !== sent) this.safely(() => this.opts.onCursor?.(next), "onCursor");
-    if (res.truncated === true) this.safely(() => this.opts.onGap?.(gaps[gaps.length - 1]!), "onGap");
-    for (const ev of fresh) this.safely(() => this.opts.onEvent?.(ev), "onEvent");
+    // The cursor comes last, once every event it covers was handed out. A callback may close the subscription: the
+    // rest of the batch is not handed out then, and neither is the cursor; after the batch's last event it still is.
+    if (gap && !this.ended) this.safely(() => this.opts.onGap?.(gap), "onGap");
+    let handedOut = 0;
+    for (const ev of fresh) {
+      if (this.ended) break;
+      this.safely(() => this.opts.onEvent?.(ev), "onEvent");
+      handedOut++;
+    }
+    for (const r of rejected) if (!this.ended) this.safely(() => this.opts.onRejected?.(r), "onRejected");
+    if (next !== sent && handedOut === fresh.length) this.safely(() => this.opts.onCursor?.(next), "onCursor");
+    return fresh.length;
   }
 
   /** Record a gap outside a batch (a poll reports its own through `truncated`). */
   protected gap(cursor: string | null): void {
     const gap: EventGap = { at: Date.now(), previousCursor: this.cursor, cursor, reason: "truncated" };
-    this.patch({ gaps: [...this.snap.gaps, gap], truncated: true });
+    this.patch({ gaps: [...this.snap.gaps, gap].slice(-MAX_REPORTS), truncated: true });
     this.safely(() => this.opts.onGap?.(gap), "onGap");
   }
 
@@ -576,7 +661,7 @@ abstract class BaseSubscription implements EventSubscription {
         resolve();
       };
       this.wake = finish;
-      this.sleeping = setTimeout(finish, ms);
+      this.sleeping = setTimeout(finish, Math.min(ms, MAX_TIMER_MS));
       this.sleeping.unref?.();
     });
   }
@@ -603,9 +688,22 @@ abstract class BaseSubscription implements EventSubscription {
   }
 }
 
+/** Says only which of an event's own fields are wrong: what the server sent has not passed the interceptors. */
+function malformed(item: unknown, issues: ReadonlyArray<{ path: ReadonlyArray<PropertyKey> }>): EventRejection {
+  const id = (item as { eventId?: unknown } | null | undefined)?.eventId;
+  const fields = [...new Set(issues.flatMap((i) => (i.path.length ? [String(i.path[0])] : [])))];
+  return {
+    at: Date.now(),
+    ...(typeof id === "string" ? { eventId: id } : {}),
+    reason: "malformed",
+    message: fields.length ? `missing or of the wrong type: ${fields.join(", ")}` : "not an object",
+  };
+}
+
 /** `events/poll` in a loop, on mcp-query's own schemas; works on every supported SDK. */
 class PollSubscription extends BaseSubscription {
   protected readonly delivery = "poll";
+  private emptyDrains = 0;
 
   /** One `events/poll` through the interceptor chain; returns how long to wait before the next. */
   protected async step(): Promise<number> {
@@ -620,8 +718,10 @@ class PollSubscription extends BaseSubscription {
       context: this.opts.context,
       state: {},
     };
-    const res = (await this.host.run(op, (o) =>
-      this.controller.request(
+    // One malformed entry must not fail the batch: the poll would be repeated from the same cursor for good.
+    let rejected: EventRejection[] = [];
+    const res = (await this.host.run(op, async (o) => {
+      const raw = await this.controller.request(
         conn,
         "events/poll",
         {
@@ -632,18 +732,31 @@ class PollSubscription extends BaseSubscription {
           ...(sent !== null && this.opts.maxAgeMs !== undefined ? { maxAgeMs: this.opts.maxAgeMs } : {}),
           ...(this.opts.maxEvents !== undefined ? { maxEvents: this.opts.maxEvents } : {}),
         },
-        PollEventsResultSchema,
+        PollEventsEnvelopeSchema,
         o.context,
         this.ac.signal,
         this.inputSchema,
-      ),
-    )) as PollEventsResult;
+      );
+      rejected = [];
+      const events: EventOccurrence[] = [];
+      for (const item of raw.events) {
+        const parsed = EventOccurrenceSchema.safeParse(item);
+        if (parsed.success) events.push(parsed.data);
+        else rejected.push(malformed(item, parsed.error.issues));
+      }
+      return { ...raw, events };
+    })) as PollEventsResult;
     if (this.ended) return 0;
 
-    this.ingest(res, sent);
+    const fresh = this.ingest(res, sent, rejected);
 
-    // hasMore: drain the backlog immediately, ignoring nextPollMs (still yields to the event loop).
-    if (res.hasMore === true) return 0;
+    // hasMore: drain the backlog immediately, ignoring nextPollMs (still yields to the event loop), as long as it gets anywhere.
+    if (res.hasMore === true) {
+      if (fresh > 0) this.emptyDrains = 0;
+      if (fresh > 0 || (this.cursor !== sent && ++this.emptyDrains <= MAX_EMPTY_DRAINS)) return 0;
+      return this.floorMs;
+    }
+    this.emptyDrains = 0;
     return Math.max(this.floorMs, res.nextPollMs ?? this.fallbackMs);
   }
 }
@@ -678,6 +791,7 @@ class StreamSubscription extends BaseSubscription {
     let sub: SdkEventSubscription | undefined;
     let openedAt: number | undefined;
     const cancel = () => void sub?.cancel().catch(() => {});
+    let sync: ReturnType<typeof setInterval> | undefined;
     this.ac.signal.addEventListener("abort", cancel, { once: true });
     try {
       const sent = this.cursor;
@@ -701,22 +815,33 @@ class StreamSubscription extends BaseSubscription {
       if (!sub) throw new MCPError("protocol", "an interceptor answered events/stream without opening the stream", this.server, EVENTS_ERROR.Unsupported);
       openedAt = Date.now();
       this.relisted = false;
+      this.schemaChanges = 0;
       if (this.opened && sent === null) this.gap(null); // nothing to resume from: what was emitted in between is gone
       this.opened = true;
       this.ingest(first, sent);
 
       const it = (sub as SdkEventSubscription)[Symbol.asyncIterator]();
+      // Heartbeats move the position while nothing matches. The SDK's cursor never passes an event that is still
+      // queued or being handled, so between events it is safe to persist, and a quiet stream's saved cursor stays fresh.
+      let waiting = false;
+      const syncCursor = () => {
+        const at = (sub as SdkEventSubscription).cursor;
+        if (waiting && !this.ended && at !== null && at !== this.cursor) this.ingest({ events: [], cursor: at }, this.cursor);
+      };
+      sync = setInterval(syncCursor, CURSOR_SYNC_MS);
+      (sync as { unref?: () => void }).unref?.();
       while (!this.ended) {
         let next: IteratorResult<EventOccurrence>;
         try {
+          waiting = true;
           next = await it.next();
         } catch (err) {
-          // Every delivered event is finished, and heartbeats may have moved the cursor past the last one.
-          const at = (sub as SdkEventSubscription).cursor;
-          if (!this.ended && at !== null && at !== this.cursor) this.ingest({ events: [], cursor: at }, this.cursor);
+          syncCursor(); // every delivered event is finished
           throw err;
+        } finally {
+          waiting = false;
         }
-        if (next.done) break;
+        if (next.done || this.ended) break;
         const event = next.value;
         // The cursor moves only once the chain let the event through: if it fails, the resubscribe replays the event.
         const batch = await this.chain("notifications/events/event", async () => ({ events: [event], cursor: event.cursor ?? null }));
@@ -730,6 +855,7 @@ class StreamSubscription extends BaseSubscription {
       if ((err as Error | undefined)?.name === "NoCompatibleDeliveryModeError") throw this.notOffered((err as { offered?: string[] }).offered ?? []);
       throw err;
     } finally {
+      clearInterval(sync);
       this.ac.signal.removeEventListener("abort", cancel);
       cancel();
       release();

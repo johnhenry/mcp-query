@@ -450,10 +450,11 @@ const sub = client.events("ops", "incident.created", { severity: "P1" }, {
   cursor: loadSavedCursor(),                        // resume point you persisted (null/absent = from now)
   onEvent: (e) => triage(e),                        // each new event, in order, deduped on eventId
   onGap: (g) => refetchAuthoritativeState(),        // the server reported truncated: true
+  onRejected: (r) => report(r),                     // a malformed event, which is not delivered
   onCursor: (c) => saveCursor(c),                   // persist durably to resume after a restart
 });
 sub.subscribe(() => render(sub.getSnapshot()));     // useSyncExternalStore-shaped
-sub.getSnapshot();  // { status, events, delivered, cursor, gaps, truncated, nextPollMs, lastPollAt, error }
+sub.getSnapshot();  // { status, events, delivered, cursor, gaps, truncated, nextPollMs, lastPollAt, error, rejected, rejections }
 sub.close();
 ```
 
@@ -468,8 +469,15 @@ sub.close();
   re-fetches. The client asks for it with the `eventsListChanged` field on `subscriptions/listen` when the
   server advertises `listChanged: true`.
 - **Polling.** The subscription polls with the server's `nextPollMs`, never faster than `pollFloorMs`
-  (default 1000, the spec's), and immediately again while the server says `hasMore`. A server
+  (default 1000, the spec's), and immediately again while the server says `hasMore`. The floor applies to
+  `hasMore` too once it brings neither events nor a new cursor, or 100 polls in a row without an event. A server
   that sends no `nextPollMs` gets `fallbackPollMs` (client-chosen, default 5000).
+- **Malformed events.** An entry of a poll that is not an event (`eventId`, `name`, `timestamp` or `data` missing or of
+  the wrong type) is not delivered: it is counted in `snapshot.rejected`, listed in `snapshot.rejections`
+  (`{ at, eventId?, reason, message }`, never what the server sent) and passed to `onRejected`. The events around it
+  arrive and the cursor moves on. On a push stream the SDK itself drops a malformed notification and reports it to its
+  own `onerror`, so it is not in `rejections`. `data` is **not** checked against `payloadSchema`: validate it in
+  `onEvent` if you depend on its shape.
 - **Cursor and resume.** The cursor is opaque. It advances on every poll, empty ones included. After a
   failed poll or a reconnect the subscription resumes from the last cursor, so nothing emitted during
   the outage is lost on a durable upstream. `maxAgeMs` bounds replay on resume. A type with no replay
@@ -479,6 +487,15 @@ sub.close();
   skipped. It is never swallowed: it appends to `snapshot.gaps` (`{ at, previousCursor, cursor }`), sets
   `snapshot.truncated`, and calls `onGap`. The subscription keeps going from the fresh cursor; re-read
   authoritative state with tools if it matters.
+- **Schema changes.** `Unsupported` with `reason: "schema_changed"` makes the subscription read the type again and
+  go on. If the server refuses the old cursor as well, it starts from now and reports a gap with `cursor: null`.
+- **Callback order.** For one batch: `onGap`, `onEvent` per event, `onRejected`, then `onCursor`. A cursor `onCursor`
+  gave you covers only events that `onEvent` was called for; one whose handler threw (it is logged) counts as handed
+  out and is not repeated. If a callback closes the subscription, the rest of the batch is not handed out and neither
+  is its cursor; closing in the last event's `onEvent` still gets the cursor. `getSnapshot().cursor` has already moved
+  past the whole batch by then, so persist from `onCursor` if you close inside one.
+- **Bounded memory.** The snapshot keeps the newest `maxBuffer` events, 100 gaps and 100 rejections; `delivered`,
+  `rejected` and `truncated` cover the whole life of the subscription.
 - **Dedupe.** On `eventId`, within one subscription (a window of `dedupeWindow`, default 2000). A new
   subscription started from a saved cursor starts with an empty window, so the replay can repeat the last
   event (at-least-once).
@@ -520,7 +537,8 @@ same as for polling. What differs:
   resubscribes from the last cursor. A type without replay (`cursor: null`) cannot resume: the snapshot gets
   a gap with `cursor: null` instead of missing events silently.
 - **Cursor.** It advances once an event has passed the interceptor chain and been delivered, so an event
-  whose chain failed transiently is delivered again. Heartbeats do not update the snapshot's cursor.
+  whose chain failed transiently is delivered again. On a quiet stream it follows the heartbeats (within a second),
+  so a saved cursor does not fall out of the server's retention window.
 - **Lazy connections** stay up while a stream is open; `idleMs` counts from its close.
 - `maxEvents`, `pollFloorMs` and `fallbackPollMs` do not apply, and `context.meta` is not sent on
   `events/stream` (the SDK's runtime takes no `_meta`; interceptors still see it).
@@ -531,7 +549,7 @@ The SDK marks its Events API experimental: it may change in a minor SDK release.
 import { useEventTypes, useEvents } from "@johnhenry/mcp-query/react";
 
 const { types } = useEventTypes("ops");                          // omit the server for the union
-const { events, status, gaps, truncated, cursor, error, refresh } =
+const { events, status, gaps, truncated, rejections, cursor, error, refresh } =
   useEvents("ops", "incident.created", { severity: "P1" }, { onCursor: saveCursor });
 ```
 
