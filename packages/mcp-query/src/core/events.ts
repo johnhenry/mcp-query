@@ -167,14 +167,19 @@ export interface EventsOpts {
   retry?: { baseMs?: number; maxMs?: number };
   /** Called for each new (deduped) event, in order, until the subscription is closed. Throwing is caught and logged. */
   onEvent?: (event: EventOccurrence) => void;
-  /** Called for each malformed event a poll returned. It is not delivered; the events around it are. */
+  /**
+   * Called for each malformed event a poll returned. It is not delivered; the events around it are. When the
+   * subscription is closed in a callback of the same poll, it is still called if `onCursor` is.
+   */
   onRejected?: (rejection: EventRejection) => void;
   /** Called when a poll reports `truncated: true`. */
   onGap?: (gap: EventGap) => void;
   /**
    * Called whenever the resume cursor changes: persist it durably to resume after a restart. Called once
-   * `onEvent` was called for every event it covers (one that threw included), so a crash in between replays them; not
-   * called if the subscription was closed before that.
+   * `onEvent` was called for every event it covers (one that threw included), so a crash in between replays them, and
+   * after `onGap` and `onRejected` of the same poll. Not called if the subscription was closed before that; closing it
+   * in the poll's last `onEvent` (or in `onGap` or `onRejected` with no event left) still gives the cursor. If it throws,
+   * it is not called again until the cursor next changes.
    */
   onCursor?: (cursor: string | null) => void;
   /**
@@ -612,17 +617,25 @@ abstract class BaseSubscription implements EventSubscription {
       lastPollAt: Date.now(),
       error: undefined,
     });
-    // The cursor comes last, once every event it covers was handed out. A callback may close the subscription: the
-    // rest of the batch is not handed out then, and neither is the cursor; after the batch's last event it still is.
-    if (gap && !this.ended) this.safely(() => this.opts.onGap?.(gap), "onGap");
+    // The cursor comes last, and only if everything it covers was reported: the gap, every event, every rejection.
+    // A listener (in `patch`) or a callback may close the subscription. Closed before anything was reported: nothing
+    // is. Closed with events left: they are not handed out, and neither is the cursor. Closed after that: the
+    // batch is finished, so an app that closes in a callback still gets on.
+    let begun = false;
+    if (gap && !this.ended) {
+      begun = true;
+      this.safely(() => this.opts.onGap?.(gap), "onGap");
+    }
     let handedOut = 0;
     for (const ev of fresh) {
       if (this.ended) break;
       this.safely(() => this.opts.onEvent?.(ev), "onEvent");
       handedOut++;
     }
-    for (const r of rejected) if (!this.ended) this.safely(() => this.opts.onRejected?.(r), "onRejected");
-    if (next !== sent && handedOut === fresh.length) this.safely(() => this.opts.onCursor?.(next), "onCursor");
+    if (handedOut === fresh.length && (begun || handedOut > 0 || !this.ended)) {
+      for (const r of rejected) this.safely(() => this.opts.onRejected?.(r), "onRejected");
+      if (next !== sent) this.safely(() => this.opts.onCursor?.(next), "onCursor");
+    }
     return fresh.length;
   }
 
