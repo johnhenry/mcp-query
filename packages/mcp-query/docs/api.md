@@ -480,7 +480,9 @@ sub.close();
   `onEvent` if you depend on its shape.
 - **Cursor and resume.** The cursor is opaque. It advances on every poll, empty ones included. After a
   failed poll or a reconnect the subscription resumes from the last cursor, so nothing emitted during
-  the outage is lost on a durable upstream. `maxAgeMs` bounds replay on resume. A type with no replay
+  the outage is lost on a durable upstream. A subscription opened while the connection is reconnecting waits for
+  it (`status: "reconnecting"`) and then starts from its `cursor`, or from now without one; if the connection gives
+  up (`maxRetries`), it ends with `status: "error"`. `maxAgeMs` bounds replay on resume. A type with no replay
   returns `cursor: null`: the snapshot's cursor stays `null` and events in a gap cannot be recovered
   (the spec says so too).
 - **Gaps.** `truncated: true` means the server started later than the cursor you supplied, so events were

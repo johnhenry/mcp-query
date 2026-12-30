@@ -101,7 +101,7 @@ export type EventsStatus =
   | "starting"
   /** The last poll succeeded. */
   | "live"
-  /** The last poll failed transiently; retrying from the last cursor. */
+  /** The last poll failed transiently (retrying from the last cursor), or it was opened during a reconnect and waits for it. */
   | "reconnecting"
   /** Ended by the server or an interceptor (not found, forbidden, denied, ...); see `error`. */
   | "error"
@@ -497,7 +497,7 @@ abstract class BaseSubscription implements EventSubscription {
 
   private async run(): Promise<void> {
     try {
-      await this.preflight();
+      await this.start();
       while (!this.ended) {
         let waitMs: number;
         try {
@@ -536,7 +536,7 @@ abstract class BaseSubscription implements EventSubscription {
             break;
           }
           this.patch({ status: "reconnecting", error: e });
-          waitMs = Math.min(this.retryMax, this.retryBase * 2 ** Math.min(this.failures++, 20));
+          waitMs = this.backoff();
         }
         if (this.ended) break;
         await this.sleep(waitMs);
@@ -545,6 +545,35 @@ abstract class BaseSubscription implements EventSubscription {
       // preflight (or anything unexpected) failed for good.
       if (!this.ended) this.end("error", err instanceof MCPError ? err : this.host.toError(err, this.server));
     }
+  }
+
+  /** `preflight()`, waiting out a reconnect: while one is going on nothing can be asked, and nothing it answers would be true. */
+  private async start(): Promise<void> {
+    while (!this.ended) {
+      let error: MCPError | undefined;
+      if (this.reconnecting()) {
+        error = new MCPError("transport", `server "${this.server}" is reconnecting`, this.server);
+      } else {
+        try {
+          await this.preflight();
+          this.failures = 0;
+          return;
+        } catch (err) {
+          error = err instanceof MCPError ? err : this.host.toError(err, this.server);
+          // The connection dropped meanwhile. Anything else is an answer, and final.
+          if (this.isTerminal(error) || !this.reconnecting()) throw error;
+        }
+      }
+      if (this.ended) return;
+      this.patch({ status: "reconnecting", error });
+      await this.sleep(this.backoff());
+    }
+  }
+
+  /** The connection is between two SDK clients. A lazy one is not waited for: using it connects it. */
+  private reconnecting(): boolean {
+    const conn = this.host.connection(this.server);
+    return conn !== undefined && !conn.isLazy && conn.state === "reconnecting";
   }
 
   /** The event type's `inputSchema` as last listed, for `Mcp-Param-*` headers. */
@@ -650,6 +679,11 @@ abstract class BaseSubscription implements EventSubscription {
     if (e.code !== undefined && TERMINAL_EVENT_CODES.includes(e.code)) return true;
     // The client is shutting down or the call was refused by the chain's own bookkeeping.
     return /client is draining/i.test(e.message);
+  }
+
+  /** The wait after one more transient failure. */
+  private backoff(): number {
+    return Math.min(this.retryMax, this.retryBase * 2 ** Math.min(this.failures++, 20));
   }
 
   private sleep(ms: number): Promise<void> {
