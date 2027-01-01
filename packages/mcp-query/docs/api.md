@@ -591,6 +591,8 @@ Subscription, snapshot, callbacks, gaps, errors and reconnects are as for push, 
 interceptor chain. The SDK makes a secret for each subscription, checks signature, age and size, answers the challenge,
 drops a repeated `webhook-id` and refreshes the grant before it ends; `close()` sends `events/unsubscribe`.
 
+- **No fixed order.** Each event is a request of its own, so two sent close together can arrive the other way round. If order
+  matters, compare `timestamp` or a number in your payload.
 - **One URL for each server.** The handler answers only for the connection it was made for.
 - **A `2xx` means "taken into this process's queue", not "stored".** After a crash, resume from the cursor `onCursor` gave you.
 - **Several processes.** The handler knows only subscriptions of its own process, and answers 503 for others. Behind a load

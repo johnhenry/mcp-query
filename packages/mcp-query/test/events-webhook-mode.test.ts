@@ -96,6 +96,7 @@ describe.skipIf(!hasSdk)('events mode "webhook" on the SDK runtime', () => {
     const sub = open({}, { sev: "P1" });
     await until(() => sub.getSnapshot().status === "live", "the subscription");
     await incidents.emit({ data: { n: 1 } });
+    await until(() => ns(sub).length === 1, "the first event"); // each event is a POST of its own: two at once may overtake each other
     await incidents.emit({ data: { n: 2 } });
     await until(() => ns(sub).length === 2, "both events");
     expect(ns(sub)).toEqual([1, 2]);
