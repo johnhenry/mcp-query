@@ -234,8 +234,8 @@ function validateExperimental(v: unknown): void {
   checkKeys(v, ["files"], "experimental");
   if (v.files === undefined) return;
   const f = v.files;
-  if (!isRecord(f)) fail(`"experimental.files" must be an object { allowUploadHosts?, allowDownloadHosts?, downloads?, maxFileSize?, accept?, upload?, download? } (got ${typeOf(f)})`);
-  checkKeys(f, ["allowUploadHosts", "allowDownloadHosts", "downloads", "maxFileSize", "accept", "upload", "download"], "experimental.files");
+  if (!isRecord(f)) fail(`"experimental.files" must be an object { allowUploadHosts?, allowDownloadHosts?, downloads?, maxFileSize?, accept?, upload?, uploadTimeoutMs?, download? } (got ${typeOf(f)})`);
+  checkKeys(f, ["allowUploadHosts", "allowDownloadHosts", "downloads", "maxFileSize", "accept", "upload", "uploadTimeoutMs", "download"], "experimental.files");
   for (const key of ["allowUploadHosts", "allowDownloadHosts"]) {
     checkType(f, key, "an array of host glob strings", isStringArray, "experimental.files");
     for (const g of (f[key] as string[] | undefined) ?? []) {
@@ -246,6 +246,7 @@ function validateExperimental(v: unknown): void {
   checkType(f, "maxFileSize", "a positive number of bytes", (x) => typeof x === "number" && Number.isFinite(x) && x > 0, "experimental.files");
   checkType(f, "accept", "an array of MIME type strings", isStringArray, "experimental.files");
   checkType(f, "upload", "a boolean", aBoolean, "experimental.files");
+  checkType(f, "uploadTimeoutMs", "a positive number of milliseconds", (x) => typeof x === "number" && Number.isFinite(x) && x > 0, "experimental.files");
   checkType(f, "download", "a boolean", aBoolean, "experimental.files");
   if (f.upload === true && !(f.allowUploadHosts as string[] | undefined)?.length) {
     fail(`"upload: true" in experimental.files needs a non-empty "allowUploadHosts": the gate denies uploads to hosts that are not allowlisted`);

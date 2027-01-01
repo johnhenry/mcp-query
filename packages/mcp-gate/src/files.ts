@@ -32,8 +32,13 @@ export interface GateFilesPolicy {
   maxFileSize?: number;
   /** MIME allowlist for `x-mcp-file` arguments (`application/pdf`, `image/*`). Absent: any type. */
   accept?: string[];
-  /** Let the gate's own client declare `upload` and perform allowlisted uploads itself (library mode). Default false. */
+  /**
+   * Allow uploads to `allowUploadHosts`. In library mode the gate's own client performs them. As a gateway, the gate passes the
+   * upload request on to a consumer that speaks 2026-07-28 and declares `upload`; the consumer sends the bytes. Default false.
+   */
   upload?: boolean;
+  /** How long a consumer has for the transfer and the repeated call, in ms. Default one hour. */
+  uploadTimeoutMs?: number;
   /** Let the gate's own client declare `download` to upstreams. Default false. */
   download?: boolean;
 }
@@ -116,6 +121,11 @@ function judgeResult(op: Operation, result: Record<string, unknown>, policy: Gat
   if (round) {
     const hosts = [...new Set(round.uploads.map(host))];
     const blocked = hosts.filter((h) => !known(h, policy?.allowUploadHosts));
+    // The consumer performs this one; the client has checked every target and passed each through this chain.
+    if (op.relaysUploads && policy?.upload && !round.legacy && hosts.length > 0 && blocked.length === 0) {
+      op.state.files = { phase: "upload", hosts, action: "relayed" };
+      return result;
+    }
     op.state.files = { phase: "upload", hosts, action: "refused" };
     if (blocked.length > 0 || hosts.length === 0) {
       throw new AuthorizationError(
@@ -124,7 +134,7 @@ function judgeResult(op: Operation, result: Record<string, unknown>, policy: Gat
     }
     throw new Error(
       `${round.label} refused: its hosts (${hosts.join(", ")}) are allowlisted, but the gate does not relay upload rounds to consumers` +
-        (round.legacy ? "" : "; set experimental.files.upload to let the gate's own client perform them"),
+        (round.legacy ? " in this older shape" : policy?.upload ? " from a finished task" : " unless experimental.files.upload is set"),
     );
   }
 

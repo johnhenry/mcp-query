@@ -57,6 +57,7 @@ export function rateLimit(opts: RateLimitOptions = {}): RateLimit {
   return {
     interceptor: async (op, next) => {
       if (op.kind === "list") return next(op); // a catalog view is computed locally: nothing to throttle
+      if (op.method === "files/upload") return next(op); // a step of a call that holds its slot already: waiting for another could wait forever
       const k = keyFn(op);
       keyServer.set(k, op.peer);
       await acquire(k);

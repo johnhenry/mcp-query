@@ -2,6 +2,7 @@
 // (with an interceptor stack: authorize → approve → circuit-break → rate-limit → redact) behind a
 // gateway Server, so an agent sees ONE governed MCP endpoint fronting many upstreams.
 
+import { serveStdio, type ServeStdioOptions, type StdioServerHandle } from "@modelcontextprotocol/server/stdio";
 import type { InteractionBroker } from "@johnhenry/mcp-query";
 import { createGateway, createGatewayHandler, rateLimit, type GatewayHandlerOptions } from "@johnhenry/mcp-query/server";
 import { createAnswerGuard, createRequestGuard } from "./interaction.js";
@@ -61,7 +62,12 @@ export interface Gate {
    * SDK's `requireBearerAuth` and pass the verified `AuthInfo` along (see the README, "Inbound
    * authentication"). Close it before the gate.
    */
-  handler(opts?: Omit<GatewayHandlerOptions, "namespace" | "interactions" | "inboundAuth" | "guardAnswers" | "guardInputRequests" | "filter" | "annotate" | "localTools">): ReturnType<typeof createGatewayHandler>;
+  handler(opts?: Omit<GatewayHandlerOptions, "namespace" | "interactions" | "inboundAuth" | "guardAnswers" | "guardInputRequests" | "filter" | "annotate" | "localTools" | "uploads">): ReturnType<typeof createGatewayHandler>;
+  /**
+   * Serve one consumer over stdio (or the `transport` given) in the protocol it opens with, 2025 or 2026-07-28. Needed for
+   * what only 2026-07-28 has, like file uploads; `server` on a `StdioServerTransport` speaks 2025 only. Closed with the gate.
+   */
+  serveStdio(opts?: Pick<ServeStdioOptions, "transport" | "onerror">): StdioServerHandle;
   close(): Promise<void>;
 }
 
@@ -101,6 +107,7 @@ export async function createGate(config: GateConfig): Promise<Gate> {
       })
     : undefined;
 
+  const files = config.experimental?.files;
   const gatewayOptions = {
     localTools: codeMode?.localTools,
     namespace: config.namespace ?? true,
@@ -121,6 +128,8 @@ export async function createGate(config: GateConfig): Promise<Gate> {
     // A 2025-era upstream's elicitation, shown to the consumer: redacted and URL-checked like an in-band round.
     guardInputRequests: createRequestGuard({ redact: config.redact, urlElicitation: config.urlElicitation }),
     extensions: config.extensions,
+    // EXPERIMENTAL: upload requests go on to a consumer that can perform them.
+    uploads: files?.upload === true ? { ...(files.uploadTimeoutMs !== undefined ? { timeoutMs: files.uploadTimeoutMs } : {}) } : false,
     partitionFrom,
     skillFilter: config.policy ? policySkillFilter(config.policy) : undefined,
     audit: parts.audit,
@@ -130,6 +139,8 @@ export async function createGate(config: GateConfig): Promise<Gate> {
     annotate: config.policy ? policyListAnnotator(config.policy, config.approval?.discovery) : undefined,
   };
   const server = createGateway(client, gatewayOptions);
+  const stdio = new Set<StdioServerHandle>();
+  const servers = new Set([server]);
 
   const addUpstream = async (name: string, upstream: GateUpstream) => {
     validateGateUpstream(name, upstream);
@@ -143,7 +154,7 @@ export async function createGate(config: GateConfig): Promise<Gate> {
     if (skillsOnly && name === skillsOnly.peer) skillsOnly.live = false; // the built-in is gone; a later upstream of that name is the operator's
     parts.dropServer(name);
     // Unlike addServer, removeServer doesn't fire capability-changed itself — push explicitly.
-    await Promise.all([server.sendToolListChanged(), server.sendResourceListChanged(), server.sendPromptListChanged()].map((p) => p.catch(() => {})));
+    await Promise.all([...servers].flatMap((s) => [s.sendToolListChanged(), s.sendResourceListChanged(), s.sendPromptListChanged()]).map((p) => p.catch(() => {})));
   };
   const updateUpstream = async (name: string, upstream: GateUpstream) => {
     await removeUpstream(name);
@@ -158,7 +169,17 @@ export async function createGate(config: GateConfig): Promise<Gate> {
     updateUpstream,
     approvals: parts.approvals,
     handler: (opts) => createGatewayHandler(client, { ...opts, ...gatewayOptions }),
+    serveStdio: (opts) => {
+      const handle = serveStdio(() => {
+        const s = createGateway(client, gatewayOptions);
+        servers.add(s);
+        return s;
+      }, opts);
+      stdio.add(handle);
+      return handle;
+    },
     close: async () => {
+      for (const handle of stdio) await handle.close().catch(() => {});
       await server.close().catch(() => {});
       await client.close();
     },

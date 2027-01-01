@@ -40,7 +40,9 @@ export async function run(argv: string[] = process.argv.slice(2)): Promise<void>
   if (!config) throw new Error(`${path} must default-export a GateConfig`);
 
   const gate = await createGate(config);
-  await gate.server.connect(new StdioServerTransport());
+  // Uploads exist on 2026-07-28 only; without them the command speaks 2025, as it always has.
+  if (config.experimental?.files?.upload) gate.serveStdio();
+  else await gate.server.connect(new StdioServerTransport());
   console.error("[mcp-gate] serving on stdio");
 
   for (const sig of ["SIGINT", "SIGTERM"] as const) {

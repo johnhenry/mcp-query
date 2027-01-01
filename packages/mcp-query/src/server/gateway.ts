@@ -12,17 +12,19 @@ import { createMcpHandler, inputRequired, Server, SdkError, SdkErrorCode, Protoc
 import { withRoutingGuard } from "./routingGuard.js";
 import { routingFromBody } from "../core/routingHeaders.js";
 import { MissingRequiredClientCapabilityError } from "@modelcontextprotocol/client";
-import type { MCPClient, CallAuditEntry, CallContext, CallRunInfo } from "../core/client.js";
+import type { MCPClient, CallAuditEntry, CallContext, CallRunInfo, UploadRelay } from "../core/client.js";
 import { MCPError, type Tool } from "../core/types.js";
 import { listKeyFor } from "../core/keys.js";
 import type { CacheKey } from "../core/keys.js";
 import { describeInteraction, isInputRequiredResult, type AuditInteraction, type ToolInteraction } from "../core/interaction.js";
 import { AuthorizationError } from "./authorize.js";
 import { applyInboundAuth, withListenAuth, type InboundAuthOptions } from "./inboundAuth.js";
-import { isInteractionRelay, type RelayIdentity, type RelayStep } from "./interactionRelay.js";
+import { invalidRequestState, isInteractionRelay, type RelayIdentity, type RelayStep } from "./interactionRelay.js";
 import { TASKS_EXT, isTaskShaped } from "../core/tasksExt.js";
 import { SKILLS_EXT } from "../core/skillsExt.js";
-import { withoutLocalDownloads } from "../core/filesExt.js";
+import { FILES_EXT, isUploadRequest, withoutLocalDownloads } from "../core/filesExt.js";
+import { serverFilesCaps } from "../core/filesTransfer.js";
+import { UploadRounds, type UploadCall, type UploadRelayOptions, type UploadRound } from "./uploadRelay.js";
 import {
   UI_EXT,
   TaskIds,
@@ -165,6 +167,13 @@ export interface GatewayOptions {
    */
   extensions?: GatewayExtensions;
   /**
+   * EXPERIMENTAL, MAY CHANGE. Pass an upstream's upload request (files extension, `io.modelcontextprotocol/files`) on to the
+   * consumer, which uploads to the targets itself and repeats the call. Needs a client with `experimental.files.upload`, and a
+   * consumer that speaks 2026-07-28 and declares `upload`. Only `url` targets with `credentials: "omit"` are passed on. The
+   * rounds are kept in memory: the repeated call must reach the same gateway. Default off: an upload request fails the call.
+   */
+  uploads?: boolean | UploadRelayOptions;
+  /**
    * Derive the tenant partition from request `_meta`. A task id is bound to the partition (and
    * `_meta.principal`) that created it, so another tenant cannot poll, answer or cancel it.
    * Default `(meta) => meta?.partition`; mcp-gate passes its own `partitionFrom`.
@@ -258,6 +267,9 @@ interface MrtrCtx {
 
 const SEP = ".";
 
+/** The first protocol revision with upload requests. */
+const FIRST_FILES_REVISION = "2026-07-28";
+
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 /** The wire code of MissingRequiredClientCapability (-32021). */
@@ -271,11 +283,12 @@ const MISSING_CAPABILITY = -32021;
  * gateway a client of their own. With `passthrough` (a forwarding upstream) the capability
  * that is missing is the consumer's own, so -32021 is the right code and is left alone.
  */
-async function viaUpstream<T>(server: string, run: () => Promise<T>, passthrough = false): Promise<T> {
+async function viaUpstream<T>(server: string, run: () => Promise<T>, passthrough: boolean | ((required: unknown) => boolean) = false): Promise<T> {
   try {
     return await run();
   } catch (e) {
-    if (!passthrough) {
+    const required = (e as { requiredCapabilities?: unknown } | null)?.requiredCapabilities ?? (e as { data?: { requiredCapabilities?: unknown } } | null)?.data?.requiredCapabilities;
+    if (!(typeof passthrough === "function" ? passthrough(required) : passthrough)) {
       if (e instanceof MissingRequiredClientCapabilityError) {
         throw new GatewayUpstreamCapabilityError(server, e.requiredCapabilities, e.message);
       }
@@ -293,7 +306,12 @@ async function viaUpstream<T>(server: string, run: () => Promise<T>, passthrough
  * subscriptions or other cross-request state (that's each entry's own job, since a
  * per-request modern Server and a long-lived legacy Server manage it very differently).
  */
-function buildGatewayServer(client: MCPClient, opts: GatewayOptions = {}, ids: TaskIds = new TaskIds(opts.extensions?.tasksSecret)): Server {
+function buildGatewayServer(
+  client: MCPClient,
+  opts: GatewayOptions = {},
+  ids: TaskIds = new TaskIds(opts.extensions?.tasksSecret),
+  rounds: UploadRounds = new UploadRounds(typeof opts.uploads === "object" ? opts.uploads : {}),
+): Server {
   const namespace = opts.namespace ?? true;
   const keep = (server: string, kind: "tool" | "resource" | "prompt", name: string) =>
     opts.filter?.(server, kind, name) ?? true;
@@ -355,12 +373,35 @@ function buildGatewayServer(client: MCPClient, opts: GatewayOptions = {}, ids: T
   // narrowed to what this consumer declared once its declaration is known (`initialize` on the
   // 2025 era; the per-request envelope on 2026-07-28). Before it is known (nothing declared yet)
   // the full computed set is shown, so a modern `server/discover` still tells a client what exists.
+  // ── relayed upload requests (files extension, #84) ──
+  const filesOf = (caps: unknown) => serverFilesCaps((caps as { extensions?: Record<string, unknown> } | undefined)?.extensions?.[FILES_EXT]);
+  /** Can an upload request of this upstream be passed on to a consumer that declared `upload`? */
+  const relaysUploads = (s: string): boolean => {
+    const c = client.connection(s);
+    return Boolean(opts.uploads) && !opts.extensions?.deny?.includes(FILES_EXT) && c?.era === "modern" && filesOf(c.capabilities).upload && filesOf(c.clientCapabilities).upload;
+  };
+  /** What the consumer declared for the files extension on this request. Nothing counts on the 2025 protocol, which has no upload requests. */
+  const consumerFiles = (ctx: MrtrCtx | undefined, meta: Record<string, unknown> | undefined): Record<string, unknown> | undefined => {
+    if (!((server.getNegotiatedProtocolVersion() ?? "") >= FIRST_FILES_REVISION)) return undefined;
+    return declaredExtensions({ allow: [FILES_EXT] }, server, ctx as never, meta)[FILES_EXT] as Record<string, unknown> | undefined;
+  };
+  const declaresUpload = (ctx: MrtrCtx | undefined, meta: Record<string, unknown> | undefined): boolean => serverFilesCaps(consumerFiles(ctx, meta)).upload;
+  /** The files settings for one upstream call: `upload` only for a consumer that gets the request. Undefined: leave the declaration as it is. */
+  const filesFor = (s: string, relay: boolean, consumer?: Record<string, unknown>): Record<string, object> | undefined => {
+    const own = (client.connection(s)?.clientCapabilities?.extensions as Record<string, Record<string, object>> | undefined)?.[FILES_EXT];
+    if (!own?.upload) return undefined;
+    if (relay) return { upload: {}, ...(own.download && consumer?.download ? { download: {} } : {}) };
+    const { upload: _performedByNobody, ...rest } = own;
+    return interactionModeFor(opts.interactions, s) === "answer" ? rest : undefined;
+  };
   const staticCaps = server.getCapabilities.bind(server);
   type Caps = ReturnType<Server["getCapabilities"]>;
   (server as { getCapabilities: () => Caps }).getCapabilities = () => {
     const known = server.getClientCapabilities();
     const consumer = known === undefined ? undefined : declaredExtensions(opts.extensions, server, undefined, undefined);
     const extensions = advertisedExtensions(client, opts.extensions, consumer);
+    // `upload` only while an upstream has it, and never to a 2025-era consumer, which cannot be sent an upload request.
+    if (servers().some(relaysUploads) && (known === undefined || declaresUpload(undefined, undefined))) extensions[FILES_EXT] = { ...extensions[FILES_EXT], upload: {} };
     return Object.keys(extensions).length ? ({ ...staticCaps(), extensions } as Caps) : staticCaps();
   };
   // ── a finished task's result ──
@@ -408,7 +449,7 @@ function buildGatewayServer(client: MCPClient, opts: GatewayOptions = {}, ids: T
   // Returns the per-call `_meta` and retry params for an upstream whose mode isn't "answer",
   // plus a `settle` that turns an upstream `input_required` into this gateway's own result.
   // "answer" returns undefined: the call is made exactly as before.
-  const mrtr = async (s: string, req: { params: { _meta?: unknown; arguments?: unknown } }, ctx: MrtrCtx, kind: "tool" | "prompt" | "resource", target: string, declared: Record<string, object> = {}) => {
+  const mrtr = async (s: string, req: { params: { _meta?: unknown; arguments?: unknown } }, ctx: MrtrCtx, kind: "tool" | "prompt" | "resource", target: string, declared: Record<string, object> = {}, round?: UploadRound) => {
     const mode = interactionModeFor(opts.interactions, s);
     if (mode === "answer") return undefined;
     const callerMeta = req.params._meta as Record<string, unknown> | undefined;
@@ -418,9 +459,10 @@ function buildGatewayServer(client: MCPClient, opts: GatewayOptions = {}, ids: T
     // Per-request client capabilities for the upstream hop: the consumer's real elicitation
     // support when forwarding, nothing when denying. Never claim more than we can deliver.
     const caps = mode === "forward" && consumerCaps?.elicitation ? { elicitation: consumerCaps.elicitation } : {};
+    const state = round ? round.requestState : ctx.mcpReq.requestState<string>();
     const interaction: ToolInteraction = {
       ...(ctx.mcpReq.inputResponses ? { inputResponses: ctx.mcpReq.inputResponses as Record<string, unknown> } : {}),
-      ...(ctx.mcpReq.requestState<string>() !== undefined ? { requestState: ctx.mcpReq.requestState<string>() } : {}),
+      ...(state !== undefined ? { requestState: state } : {}),
     };
     // The answer hop: let the guard redact/decline/refuse what the consumer typed before it
     // goes upstream. `requestState` is not handed to the guard and is left as it came.
@@ -596,10 +638,11 @@ function buildGatewayServer(client: MCPClient, opts: GatewayOptions = {}, ids: T
   const innerCall = async (s: string, tool: string, args: Record<string, unknown>, callerMeta: Record<string, unknown> | undefined, o: { run?: CallRunInfo; signal?: AbortSignal } | undefined): Promise<unknown> => {
     const qualifiedName = qualify(s, tool);
     const def = client.listTools(s).find((t) => t.name === tool);
-    const meta = upstreamMeta(callerMeta, client.connection(s), {});
+    const files = filesFor(s, false);
+    const meta = upstreamMeta(callerMeta, client.connection(s), files ? { [FILES_EXT]: files } : {});
     const route = routing("tools/call", { name: qualifiedName, arguments: args }, def?.inputSchema);
     const res = await viaUpstream(s, () =>
-      client.callTool(`${s}.${tool}`, args, { signal: o?.signal, context: { ...(meta ? { meta } : {}), routing: route, ...(o?.run ? { run: o.run } : {}) }, ...(ownAnswers(s) ? {} : { interaction: {} }) }),
+      client.callTool(`${s}.${tool}`, args, { signal: o?.signal, context: { ...(meta ? { meta } : {}), routing: route, ...(o?.run ? { run: o.run } : {}) }, ...(ownAnswers(s) ? {} : { interaction: {} }), relayUploads: { refuse: `${qualifiedName} asked for a file upload, which cannot be completed from here` } }),
     );
     if (isInputRequiredResult(res) || isTaskShaped(res)) {
       throw new MCPError("protocol", `${qualifiedName} answered with ${isTaskShaped(res) ? "a task" : "a request for input"}, which cannot be completed from here`, s);
@@ -645,10 +688,28 @@ function buildGatewayServer(client: MCPClient, opts: GatewayOptions = {}, ids: T
     const callerMeta = req.params._meta as Record<string, unknown> | undefined;
     // What the consumer declared (tasks, MCP Apps, ...) is what the upstream is told, and no more.
     const declared = declaredExtensions(opts.extensions, server, ctx as never, callerMeta);
-    const relayLegacy = relays(s);
-    const m = relayLegacy ? undefined : await mrtr(s, req, ctx, "tool", tool, declared);
-    const meta = m ? m.meta : upstreamMeta(callerMeta, client.connection(s), declared);
     const args = (req.params.arguments as Record<string, unknown>) ?? {};
+    const partition = partitionOf(callerMeta);
+    const consumer = consumerFiles(ctx, callerMeta);
+    const relaying = relaysUploads(s) && serverFilesCaps(consumer).upload;
+    const files = filesFor(s, relaying, consumer);
+    if (files) declared[FILES_EXT] = files;
+    const upCall: UploadCall | undefined = relaying ? { upstream: client.connection(s)!, tool, args, principal: callerMeta?.principal, ...(partition !== undefined ? { partition } : {}) } : undefined;
+    // A token of ours never goes upstream: it stands for what the upstream sent, for exactly this call and caller.
+    const sent = ctx.mcpReq.requestState<string>();
+    let round: UploadRound | undefined;
+    // These refusals never reach the chain, so they are audited here.
+    const audited = (e: unknown): never => {
+      opts.audit?.({ at: Date.now(), ms: 0, server: s, kind: "call", target: tool, principal: callerMeta?.principal, outcome: "denied", error: (e as Error).message, files: { phase: "upload", action: "refused" } });
+      throw e;
+    };
+    if (opts.uploads && UploadRounds.owns(sent)) round = await (upCall ? rounds.take(sent, upCall) : Promise.reject(invalidRequestState())).catch(audited);
+    const relayUploads: UploadRelay = upCall
+      ? { ...(round?.requestState !== undefined ? { requestState: round.requestState } : {}), ...(round?.uploaded ? { uploaded: true } : {}), ...(round?.hosts ? { hosts: round.hosts } : {}) }
+      : { refuse: relaysUploads(s) ? `${req.params.name} needs a file upload, and this caller did not declare the files extension with "upload" (protocol ${FIRST_FILES_REVISION})` : `${req.params.name} asked for a file upload, which this gateway does not relay` };
+    const relayLegacy = relays(s);
+    const m = relayLegacy ? undefined : await mrtr(s, req, ctx, "tool", tool, declared, round);
+    const meta = m ? m.meta : upstreamMeta(callerMeta, client.connection(s), declared);
     // What the policy / rate limit / audit may read about this request: from the BODY, never a header.
     const route = routing("tools/call", req.params, client.listTools(s).find((t) => t.name === tool)?.inputSchema);
     let relayedRes: { done: unknown } | undefined;
@@ -657,14 +718,35 @@ function buildGatewayServer(client: MCPClient, opts: GatewayOptions = {}, ids: T
       if ("round" in out) return out.round as never;
       relayedRes = out;
     }
-    const res = relayedRes
-      ? relayedRes.done
-      : m
-      ? await viaUpstream(s, () => client.callTool(`${s}.${tool}`, args, { context: { meta: m.meta, routing: route }, interaction: m.interaction }), interactionModeFor(opts.interactions, s) === "forward")
-      : await viaUpstream(s, () => client.callTool(`${s}.${tool}`, args, { context: { ...(meta ? { meta } : {}), routing: route } }));
+    // A missing `upload` is the consumer's own: the upstream's error names the right capability.
+    const theirs = (required: unknown): boolean => relaysUploads(s) && Object.hasOwn((required as { extensions?: object } | undefined)?.extensions ?? {}, FILES_EXT);
+    let res: unknown;
+    try {
+      res = relayedRes
+        ? relayedRes.done
+        : m
+        ? await viaUpstream(s, () => client.callTool(`${s}.${tool}`, args, { context: { meta: m.meta, routing: route }, interaction: m.interaction, relayUploads }), interactionModeFor(opts.interactions, s) === "forward" || theirs)
+        : await viaUpstream(s, () => client.callTool(`${s}.${tool}`, args, { context: { ...(meta ? { meta } : {}), routing: route }, relayUploads }), theirs);
+    } catch (e) {
+      // The draft wants these two as a tool result the model sees. A -32602 is passed on: the consumer knows what it means.
+      const why = (e as { data?: { files?: unknown } } | null)?.data?.files;
+      if (!upCall || !(why === "second-upload-request" || (why === "outcome-unknown" && (e as { code?: unknown }).code !== INVALID_PARAMS))) throw e;
+      return { content: [{ type: "text", text: (e as Error).message }], isError: true } as never;
+    }
+    if (upCall && isUploadRequest(res)) {
+      const { uploads } = res._meta[FILES_EXT] as { uploads: Array<{ url: string }> };
+      const hosts = [...new Set(uploads.map((t) => new URL(t.url).hostname))];
+      const token = await rounds.open(upCall, { requestState: res.requestState as string, uploaded: true, hosts }).catch(audited);
+      return { resultType: "input_required", requestState: token, _meta: { [FILES_EXT]: { uploads } } } as never;
+    }
+    // Every other round of a call that may upload gets a token too: it is the caller's alone, and remembers an earlier upload.
+    const settle = async (r: unknown): Promise<unknown> => {
+      const out = m ? m.settle(r) : r;
+      if (!upCall || !isInputRequiredResult(out) || (out.requestState === undefined && !round?.uploaded)) return out;
+      return { ...out, requestState: await rounds.open(upCall, { ...(out.requestState !== undefined ? { requestState: out.requestState } : {}), uploaded: round?.uploaded === true }).catch(audited) };
+    };
     // An upstream task handle: namespaced and handed on to a consumer that declared the tasks
     // extension; resolved here (old behaviour: the final result) for one that did not.
-    const partition = partitionOf(callerMeta);
     const task = await finishToolCall({ client, ids, ext: opts.extensions, ownAnswers, refuseRound }, res, {
       server: s, tool, meta: callerMeta, partition, declared, consumerTasks: Object.hasOwn(declared, TASKS_EXT),
       context: { ...(partition !== undefined ? { partition } : {}), ...(meta ? { meta } : {}), routing: route },
@@ -672,12 +754,12 @@ function buildGatewayServer(client: MCPClient, opts: GatewayOptions = {}, ids: T
     if (task !== undefined) {
       if (!isInputRequiredResult(task)) return withoutLocalDownloads(task) as never;
       judgeTaskResult(s, tool, task, callerMeta);
-      if (m) return m.settle(task) as never;
+      if (m) return (await settle(task)) as never;
       // `forward` to a 2025-era upstream: its rounds are relayed while the call is open, and this call is over,
       // so there is nothing a consumer's answer could be handed to.
       throw new MCPError("protocol", `${req.params.name} finished a task with a request for input, which cannot be answered through this gateway`, s);
     }
-    return withoutLocalDownloads(m ? m.settle(res) : res) as never;
+    return withoutLocalDownloads(await settle(res)) as never;
   });
 
   // ── resources (URIs are global; route reads back through the client's resolver) ──
@@ -869,7 +951,9 @@ export function createGateway(client: MCPClient, opts: GatewayOptions = {}): Ser
 export function createGatewayHandler(client: MCPClient, opts: GatewayHandlerOptions = {}): McpHttpHandler {
   // One id-signing key for the handler's lifetime (a Server is built per exchange).
   const ids = new TaskIds(opts.extensions?.tasksSecret);
-  const handler = createMcpHandler(() => buildGatewayServer(client, opts, ids), {
+  // The same for upload rounds: the repeated call is another exchange.
+  const rounds = new UploadRounds(typeof opts.uploads === "object" ? opts.uploads : {});
+  const handler = createMcpHandler(() => buildGatewayServer(client, opts, ids, rounds), {
     legacy: opts.legacy,
     onerror: opts.onerror,
     responseMode: opts.responseMode,

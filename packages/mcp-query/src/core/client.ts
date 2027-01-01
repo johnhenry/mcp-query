@@ -46,6 +46,7 @@ import {
   resolveFilesOptions,
   uploadTargetsOf,
   type AuditFiles,
+  type CheckedTarget,
   type DownloadTarget,
   type ExperimentalFilesOptions,
   type UploadRequestShape,
@@ -61,6 +62,7 @@ import {
   uploadFile,
   vetTarget,
   wireArgs,
+  type PreparedFile,
   type PreparedFiles,
 } from "./filesTransfer.js";
 import {
@@ -384,7 +386,25 @@ export interface CallToolOpts<A, R> {
    * `requestState`. Used by the gateway's `interactions: "forward"`. Never cached.
    */
   interaction?: ToolInteraction;
+  /** @internal EXPERIMENTAL files extension, for the gateway: never upload here. See {@link UploadRelay}. */
+  relayUploads?: UploadRelay;
 }
+
+/**
+ * What a gateway wants done with an upload request: `{ refuse }` fails the call with that message; otherwise the checked
+ * request is handed back as the result.
+ */
+export type UploadRelay =
+  | { refuse: string }
+  | {
+      refuse?: undefined;
+      /** The upstream's `requestState`, on a repeated call. */
+      requestState?: string;
+      /** An upload request was already passed on in this logical call: another one fails it. */
+      uploaded?: boolean;
+      /** Hosts the consumer says it uploaded to (for the audit trail). */
+      hosts?: string[];
+    };
 
 function abortError(signal: AbortSignal): Error {
   const e = new DOMException("The operation was aborted", "AbortError");
@@ -833,7 +853,12 @@ export class MCPClient {
     // EXPERIMENTAL files extension (opt-in): Blob/File params become `FileInput` metadata; inline bytes are
     // attached at send time so interceptors, audit and devtools see metadata only.
     const prepared = this.files ? await this.prepareFiles(server, def, args) : undefined;
-    const op: Operation = { kind: "call", peer: server, target: def.name, def, args: (prepared?.args ?? args) as A, context: opts.context, interaction: opts.interaction, state: {} };
+    const relay = opts.relayUploads;
+    const op: Operation = {
+      kind: "call", peer: server, target: def.name, def, args: (prepared?.args ?? args) as A, context: opts.context, interaction: opts.interaction,
+      ...(relay && relay.refuse === undefined ? { relaysUploads: true } : {}),
+      state: relay?.refuse === undefined && relay?.hosts ? { files: { phase: "upload", hosts: relay.hosts, action: "answered" } satisfies AuditFiles } : {},
+    };
     return this.run(op, (o) => this.execCall<A, R>(server, def, o.args as A, { ...opts, context: o.context }, prepared)) as Promise<R>;
   }
 
@@ -849,8 +874,9 @@ export class MCPClient {
 
     const meta = this.withMeta(conn, opts.context);
     const rollback = opts.optimistic ? this.cache.patch(opts.optimistic(args)) : undefined;
+    const relay = opts.relayUploads?.refuse === undefined ? opts.relayUploads : undefined;
     try {
-      const sdkCall = (mrtr: ReturnType<typeof mrtrParams> = mrtrParams(opts.interaction)) =>
+      const sdkCall = (mrtr: ReturnType<typeof mrtrParams> = { ...mrtrParams(opts.interaction), ...(relay?.requestState !== undefined ? { requestState: relay.requestState } : {}) }) =>
         conn.sdk.callTool(
           { name: def.name, arguments: prepared ? wireArgs(args, prepared) : args, ...(meta ? { _meta: meta } : {}), ...mrtr } as never,
           {
@@ -864,23 +890,30 @@ export class MCPClient {
             ...(opts.requestOptions ?? {}),
           },
         );
-      let result = (await sdkCall()) as unknown as R & { isError?: boolean };
+      let result = (await sdkCall().catch((err) => {
+        throw relay?.uploaded ? this.afterUpload(err, server) : err;
+      })) as unknown as R & { isError?: boolean };
       // EXPERIMENTAL files extension: an upload request is performed (each upload a separate, audited step through
       // the chain) and the call retried with the unchanged `requestState`. The retry repeats no earlier
       // `inputResponses`: the server carries what it still needs in `requestState`.
       const uploadRequest = this.files ? uploadRequestOf(result) : undefined;
-      if (uploadRequest) {
+      if (uploadRequest && opts.relayUploads) {
+        if (!relay) throw new MCPError("protocol", opts.relayUploads.refuse!, server, -32003, { files: "upload-not-relayed" });
+        if (relay.uploaded) throw this.secondUpload(server);
+        result = (await this.checkRelayedUpload(server, uploadRequest, prepared, opts)) as unknown as R & { isError?: boolean };
+      } else if (uploadRequest) {
         const requestState = await this.runUploadRound(server, uploadRequest, prepared, opts);
         result = (await sdkCall({ requestState }).catch((err) => {
           throw this.afterUpload(err, server);
         })) as unknown as R & { isError?: boolean };
-        if (uploadRequestOf(result)) {
-          throw new MCPError("protocol", "the server returned a second upload request in one logical call; refusing to upload again (experimental files extension)", server, undefined, { files: "second-upload-request" });
-        }
+        if (uploadRequestOf(result)) throw this.secondUpload(server);
       }
 
       const raw = result;
       result = this.seen(raw, "call", def.name);
+      if (uploadRequest && relay && JSON.stringify(result) !== JSON.stringify(raw)) {
+        throw new MCPError("protocol", "upload request refused: a redaction rule would change its targets, and a changed target cannot work", server, -32003, { files: "upload-redacted" });
+      }
 
       // Tool-level error channel: surfaced as data, NOT thrown (mirrors GraphQL errors[]).
       if (result.isError) rollback?.();
@@ -946,8 +979,12 @@ export class MCPClient {
     return new MCPError(e.kind, `${e.message} (the files were uploaded, but the outcome of the call is unknown: the tool may have run; check before calling it again)`, server, e.code, { files: "outcome-unknown", ...(typeof e.data === "object" ? e.data : {}) });
   }
 
-  /** Perform every upload an upload request asks for; returns the `requestState` to echo. */
-  private async runUploadRound(server: string, request: UploadRequestShape, prepared: PreparedFiles | undefined, opts: { signal?: AbortSignal; context?: CallContext }): Promise<string> {
+  private secondUpload(server: string): MCPError {
+    return new MCPError("protocol", "the server returned a second upload request in one logical call; refusing to upload again (experimental files extension)", server, undefined, { files: "second-upload-request" });
+  }
+
+  /** Check an upload request as a whole and each of its targets. Nothing is sent. */
+  private async checkUploadRound(server: string, request: UploadRequestShape, prepared: PreparedFiles | undefined): Promise<{ requestState: string; vetted: Array<{ t: UploadTarget; checked: CheckedTarget; file: PreparedFile }> }> {
     const o = this.files!;
     const endpoint = this.req(server).filesEndpoint;
     const fail = (message: string, reason: string, code?: number): never => {
@@ -966,10 +1003,6 @@ export class MCPClient {
     if (ids.length !== wanted.length || new Set(ids).size !== ids.length || !wanted.every((f) => ids.includes(f.input.id))) {
       fail("the upload request did not list exactly the files that were sent without data; not uploading", "mismatched-uploads");
     }
-    // A hand-built FileInput without `data` is metadata only: there is nothing to upload.
-    if (wanted.some((f) => f.bytes.byteLength !== f.input.size)) {
-      fail("the server asked for the bytes of a file that was given as metadata only; pass a Blob, a File or { name, mimeType, data }. Not uploading", "no-bytes");
-    }
     // Vet every target BEFORE any bytes leave: one bad target stops the whole round.
     const vetted = [];
     for (const t of targets) {
@@ -980,19 +1013,59 @@ export class MCPClient {
         throw err;
       }
     }
-    for (const { t, checked, file } of vetted) {
-      const host = checked.url.hostname;
-      const info = auditFilesFor("upload", { fileId: file.input.id, name: file.input.name, mimeType: file.input.mimeType, size: file.input.size, digest: file.input.digest, method: checked.method }, host);
-      const op: Operation = {
-        kind: "extension",
-        peer: server,
-        target: host,
-        method: "files/upload",
-        args: { fileId: file.input.id, name: file.input.name, mimeType: file.input.mimeType, size: file.input.size, digest: info.digest, host, method: checked.method },
-        context: opts.context,
-        state: { files: info },
-      };
-      await this.run(op, async () => {
+    return { requestState, vetted };
+  }
+
+  /** One upload as the interceptor chain sees it. */
+  private uploadOp(server: string, { checked, file }: { checked: CheckedTarget; file: PreparedFile }, context: CallContext | undefined, relayed = false): Operation {
+    const host = checked.url.hostname;
+    const { id: fileId, name, mimeType, size, digest } = file.input;
+    const info = auditFilesFor("upload", { fileId, name, mimeType, size, digest, method: checked.method }, host);
+    return {
+      kind: "extension",
+      peer: server,
+      target: host,
+      method: "files/upload",
+      args: { fileId, name, mimeType, size, digest: info.digest, host, method: checked.method },
+      context,
+      state: { files: relayed ? { ...info, action: "relayed" } : info },
+    };
+  }
+
+  /** An upload request as a gateway's consumer may get it: every target checked and passed by the chain, and nothing but what the draft defines. */
+  private async checkRelayedUpload(server: string, request: UploadRequestShape, prepared: PreparedFiles | undefined, opts: { context?: CallContext }): Promise<UploadRequestShape> {
+    for (const t of uploadTargetsOf(request) ?? []) {
+      const { path, credentials } = (t ?? {}) as Partial<UploadTarget>;
+      if ((path ?? undefined) !== undefined || credentials === "include") {
+        throw new MCPError("protocol", "upload request refused: a target names a path on the upstream or asks for the gateway's credential, which a gateway does not pass on", server, -32003, { files: "target-gateway-only" });
+      }
+    }
+    const { requestState, vetted } = await this.checkUploadRound(server, request, prepared);
+    for (const v of vetted) await this.run(this.uploadOp(server, v, opts.context, true), async () => undefined);
+    const uploads = vetted.map(({ t, checked, file }) => ({
+      fileId: file.input.id,
+      url: checked.url.href, // as it was judged: another parser may read another host from the original text
+      method: checked.method,
+      ...(t.form ? { form: t.form } : {}),
+      ...(Object.keys(checked.headers).length ? { headers: checked.headers } : {}),
+      credentials: "omit" as const,
+      ...(t.expiresAt ? { expiresAt: t.expiresAt } : {}),
+    }));
+    return { resultType: "input_required", requestState, _meta: { [FILES_EXT]: { uploads } } };
+  }
+
+  /** Perform every upload an upload request asks for; returns the `requestState` to echo. */
+  private async runUploadRound(server: string, request: UploadRequestShape, prepared: PreparedFiles | undefined, opts: { signal?: AbortSignal; context?: CallContext }): Promise<string> {
+    const o = this.files!;
+    const endpoint = this.req(server).filesEndpoint;
+    const { requestState, vetted } = await this.checkUploadRound(server, request, prepared);
+    // A hand-built FileInput without `data` is metadata only: there is nothing to upload.
+    if (vetted.some(({ file }) => file.bytes.byteLength !== file.input.size)) {
+      throw new MCPError("protocol", "the server asked for the bytes of a file that was given as metadata only; pass a Blob, a File or { name, mimeType, data }. Not uploading", server, undefined, { files: "no-bytes" });
+    }
+    for (const v of vetted) {
+      const { t, checked, file } = v;
+      await this.run(this.uploadOp(server, v, opts.context), async () => {
         if (checked.expiresAtMs !== undefined && checked.expiresAtMs <= (o.now ?? Date.now)()) {
           throw new FileTargetError("expired", "file target refused: it expired before the transfer started");
         }
