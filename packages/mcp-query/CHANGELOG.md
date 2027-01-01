@@ -1,5 +1,38 @@
 # @johnhenry/mcp-query
 
+## 0.12.0
+
+### Minor Changes
+
+- 8047da0: Events: `client.events(..., { mode: "webhook" })` subscribes with `events/subscribe` on the MCP SDK's Events runtime (SDK 2.6.0 or newer, `eventsSdk`), for backends with a public https address: set the connection's `eventsWebhook: { url }` and mount `createEventWebhookHandler(client, server)` from `@johnhenry/mcp-query/server` there. Delivered events run through the interceptor chain like pushed ones.
+
+  Codegen writes `GeneratedEventMap` (`EventName`, `EventArgs`, `EventData`) from each event type's `inputSchema` and `payloadSchema`, and `createTypedHooks<Tools, Events>()` has a typed `useEvents`. A schema `type` list becomes a union (`["string", "null"]` gave `string`) and `const` its literal.
+
+  Interceptors: `Operation.signal` aborts when an events subscription is closed. A gateway gives policies the event name and arguments of passed-through `events/*` requests in `args`. The error with which a server ends a push or webhook subscription, and a webhook's `deliveryStatus`, now pass the chain too (`notifications/events/terminated`, `notifications/events/delivery_status`). `useEventTypes` shows the listing as the interceptor chain let it through; it showed denied types. `rateLimit().dropServer` lets waiting operations go on; they never settled.
+
+- 9af9928: Experimental files extension (`experimental.files`), the remaining client rules of the draft:
+
+  - `path` targets and `credentials: "include"` work once the connection names its address and credential: `ConnectionConfig.experimental.files: { mcpAddress, authorization, canonicalUri }`. `include` sends the MCP `Authorization` value, only to the server's own origin. On stdio both are refused.
+  - **Breaking, experimental only:** the option `credentialHosts` is gone. It sent cookies to hosts of your choice, which the draft does not allow. Remove it: for the server's own origin set `mcpAddress` and `authorization` (above); credentials for other hosts are no longer possible.
+  - When the call that follows an upload gets no answer, a page that is no MCP answer, or `-32602`, the error says that the tool may have run (`data.files: "outcome-unknown"`).
+  - The devtools log no longer holds the `requestState` and inline file bytes of a call, nor the secrets of download targets in `notifications/tasks`.
+  - `persistCache` leaves out results with download targets; their signed URLs were saved with the cache.
+  - File ids are unique within a call, an empty file never carries `data`, and a server that advertises an unknown `revision` is treated as one without the extension.
+  - A gateway leaves `path` and `include` download targets out of results for its consumers, which cannot fetch them.
+
+  Removed, as announced in 0.10.0: `isUploadRequiredResult` (use `isUploadRequest`), `UploadRequiredShape` (use `UploadRequestShape`) and the mock server's `repeatUploadRequired` (use `repeatUploadRequest`).
+
+### Patch Changes
+
+- 54f07c8: A client can carry an internal function (`answerFilter`, for `@johnhenry/mcp-gate`) that sees each answer and error before it is cached or handed out. Without it nothing changes.
+- a415c90: Event subscriptions: when a callback or listener closes the subscription, `onCursor` is called only if everything that cursor covers was reported.
+
+  - A `subscribe` listener that closes on a batch without events no longer gets `onCursor` while `onGap` is skipped, so an app that saves the cursor learns of the gap when it resumes.
+  - Closing in the last event's `onEvent` still gives the cursor (0.11.0's notes left that exception out), and now also calls `onRejected` for the malformed entries of that batch.
+
+- 5de5e75: An event subscription (`client.events`, `useEvents`; polling and push) that is opened while the connection is reconnecting waits for the connection, with `status: "reconnecting"`. It ended with `status: "error"`, "Not connected".
+- 53239bc: File targets: host names with a final dot and the remaining special-purpose IPv6 ranges are recognised as not public.
+
 ## 0.11.0
 
 ### Minor Changes
