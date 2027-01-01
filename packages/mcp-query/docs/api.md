@@ -491,9 +491,13 @@ sub.close();
   go on. If the server refuses the old cursor as well, it starts from now and reports a gap with `cursor: null`.
 - **Callback order.** For one batch: `onGap`, `onEvent` per event, `onRejected`, then `onCursor`. A cursor `onCursor`
   gave you covers only events that `onEvent` was called for; one whose handler threw (it is logged) counts as handed
-  out and is not repeated. If a callback closes the subscription, the rest of the batch is not handed out and neither
-  is its cursor; closing in the last event's `onEvent` still gets the cursor. `getSnapshot().cursor` has already moved
-  past the whole batch by then, so persist from `onCursor` if you close inside one.
+  out and is not repeated. If a callback closes the subscription while events of the batch are left, those are not
+  handed out and neither is the cursor. Closing with no event left (in the last event's `onEvent`, for example) still
+  reports the batch's rejections and gives the cursor. If a `subscribe` listener closes it, nothing of the batch is
+  reported, the cursor included. So a cursor from `onCursor` never hides a gap or a rejection that you were not told.
+  `getSnapshot().cursor` has already moved past the whole batch by then, so persist from `onCursor` if you close
+  inside one. An `onCursor` that throws (it is logged) is not called again until the cursor next changes: until then
+  your saved position is older, which means a replay on resume, not a loss.
 - **Bounded memory.** The snapshot keeps the newest `maxBuffer` events, 100 gaps and 100 rejections; `delivered`,
   `rejected` and `truncated` cover the whole life of the subscription.
 - **Dedupe.** On `eventId`, within one subscription (a window of `dedupeWindow`, default 2000). A new

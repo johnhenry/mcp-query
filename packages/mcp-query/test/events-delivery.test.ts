@@ -229,6 +229,63 @@ describe("callbacks and unsubscribe", () => {
     expect(cursor).toBe("c3");
   });
 
+  /** One poll with these contents; returns what the callbacks were told, up to the end of the subscription. */
+  async function oneBatch(batch: object, closeOn: "listener" | "gap" | "event" | "rejected" | "throw") {
+    const { src, open, answer } = await setup();
+    answer((cursor) => (cursor === "a" ? { cursor: "b", nextPollMs: 0, ...batch } : { events: [], cursor: "b", nextPollMs: 0 }));
+    const log: string[] = [];
+    const told = (what: string, on: string) => {
+      log.push(what);
+      if (closeOn === on) sub.close();
+    };
+    const sub: EventSubscription = open({
+      cursor: "a",
+      onGap: () => told("gap", "gap"),
+      onEvent: (e) => told(`event ${e.data.n}`, "event"),
+      onRejected: (r) => told(`rejected ${r.eventId}`, "rejected"),
+      onCursor: (c) => {
+        log.push(`cursor ${c}`);
+        if (closeOn === "throw") throw new Error("disk full");
+      },
+    });
+    if (closeOn === "listener") sub.subscribe(() => sub.getSnapshot().status === "live" && sub.close());
+    if (closeOn === "throw") await until(() => src.polls.length > 3, "later polls");
+    else await sub.done;
+    await tick();
+    return { log, snapshot: sub.getSnapshot() };
+  }
+  const bad = (n: number) => occurrence(n, { data: [] });
+
+  it("a listener that closes on a batch without events gets no cursor that hides the gap or the rejections", async () => {
+    const gap = await oneBatch({ events: [], truncated: true }, "listener");
+    expect(gap.log).toEqual([]);
+    expect(gap.snapshot).toMatchObject({ status: "closed", cursor: "b", gaps: [{ previousCursor: "a", cursor: "b" }] });
+    expect((await oneBatch({ events: [bad(1)] }, "listener")).log).toEqual([]);
+    expect((await oneBatch({ events: [occurrence(1)], truncated: true }, "listener")).log).toEqual([]);
+  });
+
+  it("closing in the last event's onEvent still reports the malformed entries of the batch, then the cursor", async () => {
+    const { log } = await oneBatch({ events: [bad(1), occurrence(2), bad(3)], truncated: true }, "event");
+    expect(log).toEqual(["gap", "event 2", "rejected evt_1", "rejected evt_3", "cursor b"]);
+  });
+
+  it("closing before the last event reports neither the rejections nor the cursor", async () => {
+    expect((await oneBatch({ events: [occurrence(1), bad(2), occurrence(3)] }, "event")).log).toEqual(["event 1"]);
+    expect((await oneBatch({ events: [occurrence(1), bad(2)], truncated: true }, "gap")).log).toEqual(["gap"]);
+  });
+
+  it("closing in onGap or onRejected with no event left finishes the batch, so resuming does not repeat it for good", async () => {
+    expect((await oneBatch({ events: [bad(1)], truncated: true }, "gap")).log).toEqual(["gap", "rejected evt_1", "cursor b"]);
+    expect((await oneBatch({ events: [bad(1), bad(2)] }, "rejected")).log).toEqual(["rejected evt_1", "rejected evt_2", "cursor b"]);
+  });
+
+  it("an onCursor that throws is not called again for the same cursor", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    closers.push(() => error.mockRestore());
+    expect((await oneBatch({ events: [occurrence(1)] }, "throw")).log).toEqual(["event 1", "cursor b"]);
+    expect(error).toHaveBeenCalledTimes(1);
+  });
+
   it("an ended subscription lets go of a long-lived abort signal", async () => {
     const { open } = await setup();
     const ac = new AbortController();
