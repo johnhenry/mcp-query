@@ -12,7 +12,10 @@ import { invalidRequestState } from "./interactionRelay.js";
 export interface UploadRelayOptions {
   /** How long the consumer has for the transfer and the repeated call, in ms. Default one hour. The upstream's own limits still apply. */
   timeoutMs?: number;
-  /** Most rounds open at once. Default 1000. One caller may hold at most a tenth of them, but at least 10. */
+  /**
+   * Most rounds open at once. Default 1000. One caller may hold at most a tenth of them, but at least 10. A caller over its
+   * share loses its oldest round; when all places are taken, the caller who holds the most loses its oldest.
+   */
   maxPending?: number;
 }
 
@@ -64,13 +67,16 @@ export class UploadRounds {
     const hash = await digest([call.tool, call.args]);
     const who = UploadRounds.who(call);
     const now = Date.now();
-    let own = 0;
+    if ((round.requestState?.length ?? 0) > MAX_STATE) throw new Error("refused: the server's requestState is too large to keep");
+    const held = new Map<string, string[]>(); // per caller, oldest first
     for (const [token, r] of this.rounds) {
       if (r.expires <= now) this.rounds.delete(token);
-      else if (r.who === who) own++;
+      else held.set(r.who, [...(held.get(r.who) ?? []), token]);
     }
-    if (this.rounds.size >= this.max || own >= Math.max(10, this.max / 10)) throw new Error("refused: too many uploads through this gateway are waiting to be finished; try again later");
-    if ((round.requestState?.length ?? 0) > MAX_STATE) throw new Error("refused: the server's requestState is too large to keep");
+    // Make room, never refuse: cancelled uploads must not block later ones until they expire.
+    const own = held.get(who) ?? [];
+    if (own.length >= Math.max(10, this.max / 10)) this.rounds.delete(own[0]!);
+    else if (this.rounds.size >= this.max) this.rounds.delete([...held.values()].reduce((a, b) => (b.length > a.length ? b : a))[0]!);
     const token = PREFIX + crypto.randomUUID();
     this.rounds.set(token, { ...round, upstream: call.upstream, who, call: hash, expires: now + this.timeoutMs });
     return token;

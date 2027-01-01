@@ -703,7 +703,7 @@ function buildGatewayServer(
       opts.audit?.({ at: Date.now(), ms: 0, server: s, kind: "call", target: tool, principal: callerMeta?.principal, outcome: "denied", error: (e as Error).message, files: { phase: "upload", action: "refused" } });
       throw e;
     };
-    if (UploadRounds.owns(sent)) round = await (upCall ? rounds.take(sent, upCall) : Promise.reject(invalidRequestState())).catch(audited);
+    if (opts.uploads && UploadRounds.owns(sent)) round = await (upCall ? rounds.take(sent, upCall) : Promise.reject(invalidRequestState())).catch(audited);
     const relayUploads: UploadRelay = upCall
       ? { ...(round?.requestState !== undefined ? { requestState: round.requestState } : {}), ...(round?.uploaded ? { uploaded: true } : {}), ...(round?.hosts ? { hosts: round.hosts } : {}) }
       : { refuse: relaysUploads(s) ? `${req.params.name} needs a file upload, and this caller did not declare the files extension with "upload" (protocol ${FIRST_FILES_REVISION})` : `${req.params.name} asked for a file upload, which this gateway does not relay` };

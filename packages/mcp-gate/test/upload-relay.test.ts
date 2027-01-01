@@ -343,12 +343,27 @@ describe("gate: the repeated call", () => {
     expect((await r.raw({ requestState })).error).toMatchObject(invalid);
   });
 
-  it("is limited in number per caller", async () => {
+  it("makes room for a new round: the caller's own oldest goes, nobody else's", async () => {
     const r = await rig();
-    for (let i = 0; i < 100; i++) await token(r);
-    expect((await r.raw()).error?.message).toMatch(/too many uploads/);
-    expect(await token(r, META(UPLOAD, { principal: "someone else" }))).toMatch(/^gwup1/);
+    const other = META(UPLOAD, { principal: "someone else" });
+    const theirs = await token(r, other);
+    const mine: string[] = [];
+    for (let i = 0; i < 101; i++) mine.push(await token(r));
+    await r.put();
+    expect((await r.raw({ requestState: mine[0] })).error).toMatchObject(invalid);
+    for (const [requestState, meta] of [[mine[1], META(UPLOAD)], [mine[100], META(UPLOAD)], [theirs, other]] as const) {
+      await r.raw({ requestState }, meta);
+    }
+    expect(r.mock.fileRetries).toHaveLength(3);
   }, 30_000);
+
+  it("with uploads off, a state of the upstream that looks like a token is passed through", async () => {
+    const r = await rig({ policy: null, config: { interactions: "forward" } });
+    const states: unknown[] = [];
+    (r.gate.client.connection("up")!.sdk as unknown as { callTool: unknown }).callTool = async (p: { requestState?: string }) => (states.push(p.requestState), { content: [] });
+    expect((await r.raw({ requestState: "gwup1.x" }, META({}))).error).toBeUndefined();
+    expect(states).toEqual(["gwup1.x"]);
+  });
 
   it("answers a second upload request and an unknown outcome with isError, and never sends the call again", async () => {
     const second = await rig({ mock: { repeatUploadRequest: true } });

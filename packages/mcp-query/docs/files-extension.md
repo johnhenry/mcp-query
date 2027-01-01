@@ -175,7 +175,10 @@ pass the gate. In your own code: `createGateway` / `createGatewayHandler` with `
   `isError: true`. The gate never sends the call again.
 - **`redact`.** If a rule would change a target, the request is refused, since a changed target cannot work.
 - **Limits.** Open rounds are kept in memory: the repeated call must reach the same gate process, and a restart drops them. At most 1000
-  are open at once, 100 per caller.
+  are open at once, 100 per caller. A caller over its share loses its oldest round; when all 1000 are taken, the caller who holds the
+  most loses its oldest. On a gate that several callers share, use `inboundAuth`, or a caller can count as many.
+- **Questions too.** With `interactions: "forward"`, question rounds of a call that may upload get such a token and count as well, so their
+  repeats must also reach the same gate process.
 - **Not passed on:** the older `upload_required` shape, an upload request in the result of a finished task, and file arguments that are not
   top-level properties. Code mode cannot upload.
 
