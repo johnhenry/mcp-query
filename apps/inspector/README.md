@@ -175,16 +175,17 @@ browser through `BrowserOAuthProvider` (`src/lib/oauth.ts`), recorded by `instru
   redirect URIs and `application_type: native`. The draft itself puts no limit on `redirect_uris`, but
   lets an authorization server restrict them (for example to the document's own origin), so a strict
   server may refuse these localhost redirects for a `github.io` client; that cannot be detected ahead of
-  time and is not yet tried against any real server. Its URL
+  time. If yours refuses them, build with the override below set to `off` to register dynamically. Its URL
   is `INSPECTOR_CLIENT_METADATA_URL` in `src/lib/oauth.ts`; override it at build time with
   `VITE_INSPECTOR_CLIENT_METADATA_URL=<https url | off>`. Serve the app on a different origin or port and
   the redirect URI is not in the document, so the inspector falls back to dynamic registration (or point
   the constant at a document of your own that lists your origin).
-- **The document is not live until this change is merged and GitHub Pages rebuilds.** It is served by
-  Pages at `https://johnhenry.github.io/mcp-query/oauth/inspector-client-metadata.json`; until then that
-  URL returns 404, the pre-flight check fails, and the inspector registers dynamically (the stepper shows
-  "document not reachable (HTTP 404)"). Authorization servers that support the draft also fetch the
-  document themselves, so they need that URL to resolve.
+- **Login with the document is tested only against mock servers,** not yet against a real authorization server.
+  If you have an account on one that advertises support, connect with **direct (browser OAuth)** from
+  `http://localhost:5173/`; the summary says which registration was used.
+- **The document is served by GitHub Pages** at
+  `https://johnhenry.github.io/mcp-query/oauth/inspector-client-metadata.json`. Authorization servers fetch it
+  from there themselves, so they need to reach that URL.
 - **Issuer check (RFC 9207).** The provider keeps `discoveryState` across the redirect, so the SDK
   compares the callback's `iss` with the issuer recorded at discovery before redeeming the code. The
   summary shows pass or fail with the expected and received issuer; a failed check never redeems the

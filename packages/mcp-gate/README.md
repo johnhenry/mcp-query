@@ -818,7 +818,8 @@ error messages. `auth` excludes `getToken` and an `Authorization` header.
 
 > **Enterprise-managed authorization is untested against a real identity provider.** It is built on the SDK's
 > RFC 8693 token-exchange and RFC 7523 jwt-bearer helpers and verified only against a mock IdP and a mock
-> authorization server in this repo's tests. Treat it as experimental.
+> authorization server in this repo's tests. Treat it as experimental. To try it you need an identity provider that
+> issues ID-JAG tokens and an authorization server that accepts them; set up one upstream as `hr` above.
 
 ## Inbound authentication
 
