@@ -17,7 +17,6 @@ Tracked in [#84](https://github.com/johnhenry/mcp-query/issues/84).
 
 The 2026-11-09 revision of the draft used its own result type, `upload_required`. The draft removed it on 2026-12-14
 (commit `0608027`): an upload request is now a core `input_required` result. mcp-query speaks only the current shape.
-`isUploadRequiredResult` is still exported for one release, as a deprecated alias of `isUploadRequest`.
 
 ## Turning it on
 
@@ -44,15 +43,39 @@ Without `experimental.files` nothing changes: no capability is declared, argumen
 | `fetch` | global | injectable fetch for uploads and downloads |
 | `allowInsecureLocalhost` | `false` | permit `http://` and loopback targets (tests) |
 | `allowPrivateAddresses` | `false` | permit private, link-local, loopback and other non-global addresses |
-| `credentialHosts` | none | host globs a `credentials: "include"` target may name; any other `include` target is refused |
 | `allowedHosts` | any public host | client-side allowlist of target hosts |
 | `resolveHost` | none | resolve a name to addresses so one pointing at a private address is refused (the core cannot resolve names; without it DNS rebinding is not covered) |
 | `digest` | `false` | always send a SHA-256 `digest` (otherwise only when the tool's schema requires it) |
 
+### The server's own address and credential
+
+A target can be a `path` under the MCP address, and it can ask for the credential your MCP requests carry
+(`credentials: "include"`). The transport reveals neither, so a connection has to name them; without it such targets are refused:
+
+```ts
+servers: {
+  files: {
+    transport: () => new StreamableHTTPClientTransport(new URL("https://mcp.example.com/mcp"), { authProvider }),
+    versions: ["2026-07-28"],
+    experimental: {
+      files: {
+        mcpAddress: "https://mcp.example.com/mcp", // after redirects, if it redirects
+        authorization: async () => `Bearer ${(await authProvider.tokens())?.access_token}`, // read for each transfer
+        // canonicalUri: only if authorization discovery told you one that differs from mcpAddress
+      },
+    },
+  },
+},
+```
+
+`mcp-gate` fills this in for `{ url }` upstreams. On stdio it is ignored: a stdio server has no address, and the draft allows
+only `url` targets with `credentials: "omit"` there.
+
 ## What is implemented (all verified against the draft above)
 
 - **Capability.** Declared as `capabilities.extensions["io.modelcontextprotocol/files"]` = `{ upload?: {}, download?: {} }`; the SDK
-  puts it in the per-request `io.modelcontextprotocol/clientCapabilities` envelope. The server's advertised `upload` and
+  puts it in the per-request `io.modelcontextprotocol/clientCapabilities` envelope. A server that advertises a `revision` is
+  treated as one without the extension (none is known yet). The server's advertised `upload` and
   `maxInlineBytes` are read from its capabilities; a client never sends a file to a server that did not advertise the extension.
 - **File arguments.** Top-level tool properties marked `x-mcp-file` (`{ accept?: string[]; maxSize?: number }`). A `Blob`, `File` or
   `{ name, mimeType, data }` becomes a `FileInput` (`id`, `name`, `mimeType`, `size`, optional `digest`, optional base64 `data`).
@@ -63,14 +86,21 @@ Without `experimental.files` nothing changes: no capability is declared, argumen
   `requestState` and no `inputRequests` (`null` counts as absent; anything else, `{}` included, fails the call). The client checks that the
   list is exactly the files sent without `data`, vets every target before sending any bytes, performs each upload as its own
   operation through the interceptor chain (`kind: "extension"`, `method: "files/upload"`, `target` = host, `args` = file id, name, size,
-  mime type, digest, host, method, never bytes or the URL), then retries the same `tools/call` with `requestState` echoed unchanged
+  mime type, digest, host, method, never bytes, the URL or a credential), then retries the same `tools/call` with `requestState` echoed unchanged
   (and no earlier `inputResponses`).
   A failed or refused upload means no retry. A second upload request in one call fails the call.
 - **Targets.** HTTPS only (`http` only for loopback behind `allowInsecureLocalhost`); no userinfo; no redirects (a 3xx fails the
-  transfer); `credentials: "omit"` unless the target is `include` on a `credentialHosts` host; `Authorization`, `Cookie`, fetch-forbidden,
-  `Proxy-*`/`Sec-*` headers refused; proxy-steering headers refused on `include`; `form` rules (POST only, no content headers, field
+  transfer); never cookies; `Authorization`, `Cookie`, fetch-forbidden, `Proxy-*`/`Sec-*` headers refused; proxy-steering headers
+  refused on `include` and `path`; `form` rules (POST only, no content headers, field
   name rules); `expiresAt` must be RFC 3339 with a zone and in the future, re-checked just before each transfer; non-global addresses
-  refused (IPv4 and IPv6 literals, `localhost` names, optional `resolveHost`); unknown members refused; `null` members ignored.
+  refused (IPv4 and IPv6 literals, `localhost` names, optional `resolveHost`); unknown members refused at any depth; `null` members ignored.
+- **`path` targets.** Appended to the path of `mcpAddress`, before its query. Only letters, digits, `-`, `_`, `~`, `.` in each segment, and
+  no `.` or `..` segment. Plain http only if the MCP address is on loopback; the address itself may be private. `allowedHosts` applies.
+- **`credentials: "include"`.** Accepted on a `path` target, or on a `url` with the origin of `canonicalUri` (default: `mcpAddress`). The
+  `authorization` value is sent with it, and with nothing else. It never appears in an operation, the audit trail or the devtools log.
+- **No automatic repeats.** Neither an upload nor the call that follows it is sent again. If that call ends without an answer, or with
+  `-32602` (a server's answer to a retry it has seen before), the tool may have run: the error says so and has `data.files: "outcome-unknown"`.
+  Tell the user or model, and do not call again unasked.
   `form` targets are sent as `multipart/form-data` built by hand: fields in order, then the file, a 128-bit random boundary,
   WHATWG quoting, base name only for `filename`. Without `form`, `Content-Type` is sent exactly as the target lists it.
 - **Downloads.** `result._meta["io.modelcontextprotocol/files"].downloads`. `client.fetchDownload(server, target)` vets the target,
@@ -81,7 +111,8 @@ Without `experimental.files` nothing changes: no capability is declared, argumen
   cached snapshot leaves the result out). A call that carried files is never cached. A cached tool result that
   carries download URLs is cached no longer than its earliest `expiresAt` and is kept out of the shared L2 store. Bytes are never cached.
 - **Audit.** `CallAuditEntry.files` on the upload/download step: `phase`, `fileId`, `name`, `mimeType`, `size`, `digest`, `host`, `method`.
-  Never content, never the URL (it carries a secret signature).
+  Never content, never the URL (it carries a secret signature). The devtools message log keeps the origin of a target's URL and the names
+  of its headers and form fields; the rest, `requestState` and inline `data` are redacted.
 
 ## SDK versions
 
@@ -112,6 +143,9 @@ Uploads bypass the gate by design: the client sends bytes straight to a URL the 
   result is untouched, the audit entry records the stripped hosts); `downloads: "refuse"` fails the whole call instead. Strip was chosen
   because a half-useful result is better than a failed call, and the model never sees these URLs anyway; refuse is there for strict setups.
 - `x-mcp-file` arguments are limited by `maxFileSize` and `accept` (MIME allowlist).
+- A `path` download target counts as the upstream's own host. A target without a readable host is never allowed, also not by `"*"`.
+- A gateway hands its consumers only download targets they can fetch: `path` and `credentials: "include"` targets, which mean the address and
+  the credential of the gate itself, are always left out. Fetch those with `gate.client.fetchDownload` in library mode.
 - The upload refusal is always on. The download stripping and
   argument limits apply only when `experimental.files` is configured, so an unconfigured gate behaves as before.
 - The gate declares nothing to upstreams by default, even with a policy; `upload` / `download` are separate opt-ins.
@@ -127,13 +161,13 @@ Uploads bypass the gate by design: the client sends bytes straight to a URL the 
 
 ## Not verified / not implemented
 
-- `path` targets (resolved against the MCP address) are refused: the client does not track the MCP address, so the rule is unverified here.
-- The draft's rule that `credentials: "include"` must attach the MCP `Authorization` credential is **not implemented**: `include` only sets
-  fetch's `credentials` (cookies) for an allowlisted host; the bearer token lives in the SDK's transport and is not available to this layer.
-- stdio's "only `url` targets with `omit`" rule is not enforced separately.
+- Staging, finalizing and consuming a `requestState` once are rules for servers. mcp-query has no server side for this extension, so none of them
+  is implemented or tested here; the mock server is a fixture, not a reference.
 - `x-mcp-file` inside array items or `anyOf`/`oneOf` branches is not handled by the client (top-level properties only); the lint rule and
   the gate scan more widely or not at all as noted in code.
 - Uploads are read fully into memory (no streaming); there is no automatic repeat of a failed `PUT`; range requests for downloads are not used.
 - The draft's open questions (finalize handles, resource support, `omit` origin binding, a failure signal, the download shape, mandatory
   digests) are open upstream and may change the wire shapes. The download shape in particular has not been reviewed by the working group.
-- Behaviour against any real server: none was available. Only the mock fixture was exercised.
+- Behaviour against any real server: not run yet, only the mock fixture. For downloads there is one:
+  [github-mcp-server](https://github.com/github/github-mcp-server/blob/main/docs/feature-flags.md) with its `files_extension` flag returns
+  download targets for files of public repositories. No public server with uploads is known.

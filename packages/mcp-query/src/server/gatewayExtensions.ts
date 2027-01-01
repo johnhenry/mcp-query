@@ -20,6 +20,7 @@ import * as z from "zod";
 import type { MCPClient, CallAuditEntry, CallContext } from "../core/client.js";
 import type { ServerConnection } from "../core/connection.js";
 import { SKILLS_EXT } from "../core/skillsExt.js";
+import { withoutLocalDownloads } from "../core/filesExt.js";
 import { TASKS_EXT, isTaskShaped } from "../core/tasksExt.js";
 import type { Skill, SkillEntry, SkillOpts } from "../core/skills.js";
 import type { RoutingInfo } from "../core/routingHeaders.js";
@@ -421,7 +422,7 @@ export function installExtensionHandlers(h: ExtensionHost): void {
     h.refuseRound?.(ref.server, method, res);
     h.judgeTaskResult?.(ref.server, ref.tool, (res as { result?: unknown } | undefined)?.result, meta);
     // The consumer only ever sees the namespaced id.
-    return (method === "tasks/get" ? { ...res, taskId: params.taskId } : res) as never;
+    return (method === "tasks/get" ? { ...res, ...("result" in (res as object) ? { result: withoutLocalDownloads((res as { result?: unknown }).result) } : {}), taskId: params.taskId } : res) as never;
   };
   server.setRequestHandler("tasks/get" as never, { params: taskParams } as never, ((p: never, c: never) => taskCall("tasks/get", p, c)) as never);
   server.setRequestHandler("tasks/update" as never, { params: taskParams } as never, ((p: never, c: never) => taskCall("tasks/update", p, c)) as never);

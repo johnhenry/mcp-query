@@ -24,7 +24,17 @@ export function resolveHttpUpstream(upstream: GateUpstream): ConnectionConfig {
   // `auth`: one token source per resolved upstream, shared by every (re)connection of it, so the
   // cache survives reconnects. A 401 drops the cached token so the retry fetches a fresh one.
   const source = auth ? tokenSourceFor(url, auth) : undefined;
+  const token = source ? () => source.token() : getToken;
+  const fixed = Object.entries(headers ?? {}).find(([k]) => k.toLowerCase() === "authorization")?.[1];
   return {
+    // For file targets that point back at the upstream itself (files extension, only with `experimental.files`).
+    experimental: {
+      files: {
+        mcpAddress: url,
+        // The same precedence as the transport: a token wins over a fixed header.
+        ...(token || fixed !== undefined ? { authorization: async () => { const t = await token?.(); return t ? `Bearer ${t}` : fixed; } } : {}),
+      },
+    },
     transport: () =>
       new StreamableHTTPClientTransport(new URL(url), {
         ...(headers ? { requestInit: { headers } } : {}),

@@ -22,6 +22,7 @@ import { applyInboundAuth, withListenAuth, type InboundAuthOptions } from "./inb
 import { isInteractionRelay, type RelayIdentity, type RelayStep } from "./interactionRelay.js";
 import { TASKS_EXT, isTaskShaped } from "../core/tasksExt.js";
 import { SKILLS_EXT } from "../core/skillsExt.js";
+import { withoutLocalDownloads } from "../core/filesExt.js";
 import {
   UI_EXT,
   TaskIds,
@@ -669,14 +670,14 @@ function buildGatewayServer(client: MCPClient, opts: GatewayOptions = {}, ids: T
       context: { ...(partition !== undefined ? { partition } : {}), ...(meta ? { meta } : {}), routing: route },
     });
     if (task !== undefined) {
-      if (!isInputRequiredResult(task)) return task as never;
+      if (!isInputRequiredResult(task)) return withoutLocalDownloads(task) as never;
       judgeTaskResult(s, tool, task, callerMeta);
       if (m) return m.settle(task) as never;
       // `forward` to a 2025-era upstream: its rounds are relayed while the call is open, and this call is over,
       // so there is nothing a consumer's answer could be handed to.
       throw new MCPError("protocol", `${req.params.name} finished a task with a request for input, which cannot be answered through this gateway`, s);
     }
-    return (m ? m.settle(res) : res) as never;
+    return withoutLocalDownloads(m ? m.settle(res) : res) as never;
   });
 
   // ── resources (URIs are global; route reads back through the client's resolver) ──
