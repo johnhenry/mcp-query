@@ -171,7 +171,7 @@ export interface EventsOpts {
   dedupeWindow?: number;
   /** Backoff after a transient failure: `base * 2^n`, capped at `max` (ms). Default 500 / 30000. */
   retry?: { baseMs?: number; maxMs?: number };
-  /** Called for each new (deduped) event, in order, until the subscription is closed. Throwing is caught and logged. */
+  /** Called for each new (deduped) event, in the order of arrival, until the subscription is closed. Throwing is caught and logged. */
   onEvent?: (event: EventOccurrence) => void;
   /**
    * Called for each malformed event a poll returned. It is not delivered; the events around it are. When the
