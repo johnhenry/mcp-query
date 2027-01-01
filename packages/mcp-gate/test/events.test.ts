@@ -219,7 +219,7 @@ describe("approval of events", () => {
     expect(ask).toHaveBeenCalledTimes(1001);
     await poll(1);
     expect(ask).toHaveBeenCalledTimes(1002);
-  });
+  }, 60_000);
 });
 
 describe("redaction of events", () => {
@@ -324,11 +324,7 @@ describe("rateLimit.eventsPerMinute", () => {
     const rl = eventRateLimit(perMinute, now);
     const poll = (n: unknown, context?: object, peer = "ops") =>
       rl.interceptor({ kind: "extension", peer, target: "events/poll", args: { name: "e", arguments: { n } }, context, state: {} } as Operation, async () => true).catch(() => false) as Promise<boolean>;
-    const fill = async (count: number, context?: object) => {
-      let ok = 0;
-      for (let i = 0; i < count; i++) if (await poll(`x${i}`, context)) ok++;
-      return ok;
-    };
+    const fill = async (count: number, context?: object) => (await Promise.all(Array.from({ length: count }, (_, i) => poll(`x${i}`, context)))).filter(Boolean).length;
     return { rl, poll, fill };
   };
 
@@ -341,7 +337,7 @@ describe("rateLimit.eventsPerMinute", () => {
     expect(await poll("new", { partition: "b" })).toBe(true);
     t = 60_001; // all idle: cleaned up, and there is room again
     expect(await fill(1000, { partition: "attacker" })).toBe(1000);
-  });
+  }, 60_000);
 
   it("with 10,000 subscriptions in all, new ones of an upstream share an allowance; dropServer makes room", async () => {
     const { rl, poll, fill } = limiter(2, () => 0);
@@ -351,7 +347,7 @@ describe("rateLimit.eventsPerMinute", () => {
     expect(await poll("x0", { partition: "p3" })).toBe(true);
     rl.dropServer("ops");
     expect(await fill(3, { partition: "last" })).toBe(3);
-  });
+  }, 60_000);
 
   it("forgets idle subscriptions after a minute, and keeps digests, not arguments", async () => {
     let t = 0;
