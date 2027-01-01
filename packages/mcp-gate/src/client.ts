@@ -6,10 +6,10 @@
 
 import { MCPClient, type InteractionBroker, type Operation, type RequestInterceptor, type CallAuditEntry, type ConnectionConfig } from "@johnhenry/mcp-query";
 import { authorize, listFilter, rateLimit, circuitBreaker, extensionAllowed, interactionModeFor, InteractionRelay, UI_EXT, type AuthzRequest, type RateLimit, type CircuitBreaker } from "@johnhenry/mcp-query/server";
-import { redact } from "./redact.js";
+import { redactor } from "./redact.js";
 import { compilePolicy, policyListAnnotator, policyListFilter, type GateConfig, type GateUpstream } from "./config.js";
 import { createApproval } from "./approval.js";
-import { eventApprovals, eventNameGuard, eventRateLimit, exceptNotices, policyEventFilter } from "./events.js";
+import { eventApprovals, eventNameGuard, eventRateLimit, exceptEventNotices, policyEventFilter } from "./events.js";
 import { forwardsAnything, urlElicitationPolicy } from "./interaction.js";
 import { filesGuard } from "./files.js";
 import { resolveHttpUpstream } from "./upstream-http.js";
@@ -94,10 +94,11 @@ export async function buildGateClient(config: GateConfig, resolve: (u: GateUpstr
   const events = config.rateLimit?.eventsPerMinute ? eventRateLimit(config.rateLimit.eventsPerMinute) : undefined;
   if (events) interceptors.push(events.interceptor);
   const cb: CircuitBreaker | undefined = config.circuitBreaker ? circuitBreaker({ ...config.circuitBreaker, keyFn: tenantKey }) : undefined;
-  if (cb) interceptors.push(exceptNotices(cb.interceptor));
+  if (cb) interceptors.push(exceptEventNotices(cb.interceptor));
   const rl: RateLimit | undefined = config.rateLimit ? rateLimit({ concurrency: config.rateLimit.concurrency, keyFn: config.rateLimit.keyFn ?? tenantKey }) : undefined;
-  if (rl) interceptors.push(exceptNotices(rl.interceptor));
-  if (config.redact?.length) interceptors.push(redact(config.redact));
+  if (rl) interceptors.push(exceptEventNotices(rl.interceptor));
+  const dlp = config.redact?.length ? redactor(config.redact) : undefined;
+  if (dlp) interceptors.push(dlp.interceptor);
 
   const rawAudit: (entry: CallAuditEntry) => unknown =
     config.audit ?? ((e) => console.error(`[gate] ${e.principal ?? "-"} ${e.kind} ${e.server}.${e.target} -> ${e.outcome}`));
@@ -126,6 +127,8 @@ export async function buildGateClient(config: GateConfig, resolve: (u: GateUpstr
     // Declarative `{command}`/`{url}` specs get their transport factory built here.
     servers: Object.fromEntries(Object.entries(config.upstreams).map(([name, up]) => [name, resolve(up)])),
     interceptors,
+    // The client caches and polls past the chain: redact there too, before anything is kept.
+    ...(dlp ? { answerFilter: dlp.filter } : {}),
     onCall,
     ...(config.eventsSdk ? { eventsSdk: config.eventsSdk } : {}),
     clientInfo: config.clientInfo ?? { name: "mcp-gate", version: "0.4.0", title: "MCP Gate" },

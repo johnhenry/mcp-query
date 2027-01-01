@@ -227,6 +227,8 @@ export interface EventsHost {
   run(op: Operation, exec: (op: Operation) => Promise<unknown>): Promise<unknown>;
   /** `client.listEvents(server, opts)`: the cached listing, run through the interceptor chain as a `kind: "event"` operation. */
   listTypes(server: string, opts?: ListEventsOpts): Promise<ServerEventType[]>;
+  /** What of a listing is cached and handed out (`MCPClientConfig.answerFilter`). */
+  seenList(types: ServerEventType[]): ServerEventType[];
   /** `MCPClientConfig.eventsSdk` is set, so `mode: "stream"` may be tried. */
   streamEnabled: boolean;
   /** Request `_meta` from a CallContext (caller meta, log level). */
@@ -284,7 +286,7 @@ export class EventsController {
         cursor = res.nextCursor;
         if (!cursor) break;
       }
-      const tagged: ServerEventType[] = events.map((e) => ({ ...e, server }));
+      const tagged = this.host.seenList(events.map((e) => ({ ...e, server })));
       this.host.cache.write(key, tagged, {
         staleTime: opts.staleTime ?? cacheTtl(last),
         tags: [serverTag(server), eventsTag(server)],

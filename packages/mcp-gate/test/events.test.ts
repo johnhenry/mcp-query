@@ -239,6 +239,14 @@ describe("redaction of events", () => {
     expect(src.polls.every((p) => p.cursor == null || /^c\d$/.test(String(p.cursor)))).toBe(true);
   });
 
+  it("caches a listing redacted, once, with names and schemas as they are", async () => {
+    const { gate, src } = await rig({ redact: [{ pattern: "incident|happened", replacement: "<happened>" }] });
+    src.spec.types[0] = { name: "incident.created", description: "incident" };
+    const [first] = await gate.client.listEvents("ops", { force: true });
+    expect(first).toMatchObject({ name: "incident.created", description: "<happened>" });
+    expect(gate.client.cache.getSnapshot({ kind: "eventList", server: "ops" })!.data).toContainEqual(first);
+  });
+
   it.skipIf(!hasSdk)("covers the error that ends a stream, which also passes an open breaker and a spent allowance", async () => {
     const ask = vi.fn(() => "allow" as const);
     const audit: Array<{ target: string; outcome: string }> = [];

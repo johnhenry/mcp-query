@@ -23,7 +23,7 @@ import { ListenManager } from "./listen.js";
 import type { SessionStore } from "./sessionStore.js";
 import { capsTag, serverTag } from "./tags.js";
 import { SKILLS_EXT } from "./skillsExt.js";
-import { TASKS_EXT, TaskNotificationParamsSchema, type DetailedTask } from "./tasksExt.js";
+import { TASKS_EXT, TaskNotificationParamsSchema } from "./tasksExt.js";
 import { EVENTS_EXT, EVENTS_LIST_CHANGED, EventsListChangedParamsSchema } from "./eventsExt.js";
 import type { EventsSdk, EventsSdkLoader, EventsWebhookConfig, SdkEventsExtension } from "./eventsSdk.js";
 import type {
@@ -148,8 +148,8 @@ export interface ConnectionDeps {
   onCatalogFetched?: (server: string, kind: "tools" | "resources" | "resourceTemplates" | "prompts") => void | Promise<void>;
   /** The server sent `notifications/events/list_changed` (Events extension): its cached event-type listing is stale. */
   onEventsListChanged?: (server: string) => void;
-  /** Takes a pushed task snapshot (`notifications/tasks`) instead of the cache: the client runs it through its interceptors first. */
-  onTaskPushed?: (conn: ServerConnection, task: DetailedTask) => void;
+  /** What of a pushed task snapshot is cached (`MCPClientConfig.answerFilter`). */
+  filterTask?: <T extends { taskId: string }>(task: T) => T;
   /** Server-emitted log messages (notifications/message). */
   onLog?: (server: string, entry: { level: string; logger?: string; data: unknown }) => void;
   /** Every JSON-RPC message in/out (for the devtools message log). */
@@ -584,8 +584,8 @@ export class ServerConnection {
     // Tasks extension (SEP-2663): unsolicited task snapshots. Custom method —
     // registered with an explicit schema; params ARE a DetailedTask.
     this.client.setNotificationHandler("notifications/tasks", { params: TaskNotificationParamsSchema }, (params) => {
-      if (this.deps.onTaskPushed) return this.deps.onTaskPushed(this, params);
-      this.cache.write({ kind: "task", server: this.name, taskId: params.taskId }, this.deps.carryUploadRequests ? withoutUploadRequest(params) : params, {
+      const task = this.deps.carryUploadRequests ? withoutUploadRequest(params) : params;
+      this.cache.write({ kind: "task", server: this.name, taskId: params.taskId }, this.deps.filterTask?.(task) ?? task, {
         tags: [serverTag(this.name)],
       });
     });

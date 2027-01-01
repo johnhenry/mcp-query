@@ -1,9 +1,9 @@
 // `redact` on task snapshots and `input_required` rounds: everything but what routes them is content.
 import { InMemoryTransport, Server } from "@modelcontextprotocol/server";
-import { expect, it, vi } from "vitest";
+import { expect, it } from "vitest";
 import type { Operation } from "@johnhenry/mcp-query";
 import { MockMCPServer } from "@johnhenry/mcp-query/testing";
-import { compilePolicy, createGate, redact } from "../src/index.js";
+import { createGate, redact } from "../src/index.js";
 
 const rules = [{ pattern: "sk-\\w+" }, { pattern: "working|completed|t1|2027|s1" }];
 const run = (result: unknown, kind = "call") => redact(rules)({ kind, peer: "up", target: "t", state: {} } as Operation, async () => result);
@@ -30,30 +30,6 @@ it("spares only values that are what they should be: strings as ids, real timest
   const stamp = async (createdAt: string) => ((await run({ taskId: "t1", status: "working", createdAt })) as { createdAt: string }).createdAt;
   for (const ok of [AT, "2027-12-31T23:59:59.123456+05:30", "2027-06-30T23:59:60Z"]) expect(await stamp(ok)).toBe(ok);
   for (const bad of ["2027-01-01T4111111111111111Z", "2027-01-01T00:00:00.4111111111111111Z", "2027-13-01T00:00:00Z", "2027-01-32T00:00:00Z", "2027-01-01T24:00:00Z", "2027-01-01T00:00:00Z sk-a", "2027-01-01T00:00:00"]) expect(await stamp(bad), bad).toContain(X);
-});
-
-it("covers a task snapshot that a 2025-era upstream pushes, without asking or counting", async () => {
-  const ask = vi.fn(() => "allow" as const);
-  const seen: string[] = [];
-  const up = new MockMCPServer({ tools: [{ name: "t", handler: () => ({ content: [] }) }] }, { era: "legacy" });
-  const gate = await createGate({
-    upstreams: { up: { transport: up.transport } },
-    redact: [{ pattern: "sk-\\w+" }],
-    policy: (r) => (seen.push(`${r.kind} ${r.method}`), r.kind === "task" ? "approve" : "allow"),
-    approval: { handler: ask },
-    audit: () => {},
-  });
-  const task = { taskId: "7", status: "completed", createdAt: AT, lastUpdatedAt: AT, ttlMs: null, statusMessage: "sk-a", result: { content: [{ type: "text", text: "sk-b" }] } };
-  await up.notifyTaskStatus(task);
-  const cached = () => gate.client.cache.getSnapshot({ kind: "task", server: "up", taskId: "7" })?.data;
-  await vi.waitFor(() => expect(cached()).toBeDefined());
-  expect(cached()).toEqual({ ...task, statusMessage: X, result: { content: [{ type: "text", text: X }] } });
-  expect(seen).toContain("task notifications/tasks");
-  expect(ask).not.toHaveBeenCalled();
-  const push = { kind: "task", server: "up", target: "notifications/tasks", method: "notifications/tasks", destructive: false, readOnly: false } as const;
-  expect(compilePolicy({ allow: ["up.other"] })(push)).toBe("allow");
-  await gate.close();
-  await up.close();
 });
 
 it("holds for a tool call through the gate's client", async () => {

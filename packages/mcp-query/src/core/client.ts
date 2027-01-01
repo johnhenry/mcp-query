@@ -20,7 +20,7 @@ import { cacheScope, cacheTtl, ServerConnection, type ConnectionConfig } from ".
 import { rootsResult } from "./handlers.js";
 import { InteractionBroker } from "./interactions.js";
 import type { TrafficEvent } from "./instrument.js";
-import { runInterceptors, type CatalogName, type Operation, type RequestInterceptor } from "./interceptors.js";
+import { runInterceptors, type CatalogName, type AnswerFilter, type Operation, type RequestInterceptor } from "./interceptors.js";
 import { Router } from "./router.js";
 import { argsHash, serializeKey, type CacheKey } from "./keys.js";
 import { capsTag, resourceTag, serverTag, type Tag } from "./tags.js";
@@ -104,6 +104,8 @@ export interface MCPClientConfig {
   devtools?: DevtoolsSink;
   /** Request interceptors (auth, tracing, rate-limit, …) wrapping every read/call/query. */
   interceptors?: RequestInterceptor[];
+  /** @internal For @johnhenry/mcp-gate, which redacts here; may change in any release. See {@link AnswerFilter}. */
+  answerFilter?: AnswerFilter;
   /** Retry count for *reads* (resource reads + tool queries are safe to retry). Default 0. */
   retry?: number;
   /** Identity advertised to every server. Defaults to mcp-query's own. */
@@ -425,6 +427,7 @@ export class MCPClient {
   private taskPollMs: number;
   private defaultRequestOptions?: RequestTimeoutOpts;
   private interceptors: RequestInterceptor[];
+  private answerFilter?: AnswerFilter;
   private onCall?: (entry: CallAuditEntry) => void | Promise<void>;
   private draining = false;
   private inFlight = new Set<Promise<unknown>>();
@@ -444,6 +447,7 @@ export class MCPClient {
     this.devtools = cfg.devtools;
     this.interactions = cfg.interactions;
     this.interceptors = cfg.interceptors ?? [];
+    this.answerFilter = cfg.answerFilter;
     this.onCall = cfg.onCall;
     this.cacheStore = cfg.cacheStore;
     this.retryCount = cfg.retry ?? 0;
@@ -511,6 +515,7 @@ export class MCPClient {
       toError: (e, n) => this.toError(e, n, "protocol"),
       run: (op, exec) => this.run(op, exec),
       listTypes: (n, o) => this.listEvents(n, o),
+      seenList: (types) => this.seen(types, "event", "events"),
       streamEnabled: cfg.eventsSdk !== undefined,
       meta: (c, ctx) => this.withMeta(c, ctx),
     });
@@ -543,7 +548,7 @@ export class MCPClient {
         this.devtools?.emit({ type: "server-state", server: s, state, capabilities: caps });
       },
       onEventsListChanged: (s) => this.eventsCtl.invalidate(s),
-      ...(this.interceptors.length ? { onTaskPushed: (c: ServerConnection, task: DetailedTask) => void this.takeTaskPush(c, task) } : {}),
+      filterTask: (task) => this.seen(task, "task", task.taskId),
       onCatalogFetched: (s, kind) => (this.interceptors.length ? this.refreshView(s, kind) : undefined),
       onCapabilitiesChanged: (s, kind) => {
         for (const cb of this.capListeners) cb(s, kind);
@@ -651,6 +656,14 @@ export class MCPClient {
     return base;
   }
 
+  /** An upstream's answer as it may be cached and handed out (`answerFilter`). Whatever the client itself needs, it reads from the original. */
+  private seen<T>(answer: T, kind: Operation["kind"], target: string): T {
+    return this.answerFilter ? (this.answerFilter.answer(answer, { kind, target }) as T) : answer;
+  }
+  private seenError<E>(err: E): E {
+    return this.answerFilter ? (this.answerFilter.error(err) as E) : err;
+  }
+
   private audit(op: Operation, at: number, outcome: CallAuditEntry["outcome"], error?: string, result?: unknown): void {
     if (!this.onCall) return;
     const interaction = describeInteraction(result, op.interaction);
@@ -752,10 +765,11 @@ export class MCPClient {
     const conn = this.req(server);
     const meta = this.withMeta(conn, opts.context);
     try {
-      return await conn.sdk.readResource(
+      const raw = await conn.sdk.readResource(
         { uri, ...(meta ? { _meta: meta } : {}), ...mrtrParams(opts.interaction) } as never,
         { allowInputRequired: true, cacheMode: "bypass", ...this.defaultRequestOptions, ...(opts.requestOptions ?? {}) } as never,
       );
+      return this.seen(raw, "read", uri);
     } catch (err) {
       throw this.toError(err, server, "protocol");
     }
@@ -780,7 +794,7 @@ export class MCPClient {
           return fromL2.data;
         }
         const meta = this.withMeta(conn, opts.context);
-        const res = await this.withRetry(() =>
+        const raw = await this.withRetry(() =>
           conn.sdk.readResource(
             { uri, ...(meta ? { _meta: meta } : {}) },
             // mcp-query's MCPCache is the caching layer — bypass the SDK's own
@@ -788,6 +802,7 @@ export class MCPClient {
             { signal: abort.signal, cacheMode: "bypass", ...this.defaultRequestOptions, ...(opts.requestOptions ?? {}) },
           ),
         );
+        const res = this.seen(raw, "read", uri);
         const extra = typeof opts.providesTags === "function" ? opts.providesTags(res) : opts.providesTags ?? [];
         const tags = [resourceTag(server, uri), serverTag(server), ...extra];
         // SEP-2549: explicit caller staleTime wins; else the server's ttlMs (0 = stale now).
@@ -798,7 +813,7 @@ export class MCPClient {
         return res;
       } catch (err) {
         this.cache.setError(key, this.toError(err, server, "protocol"));
-        throw err;
+        throw this.seenError(err);
       } finally {
         this.cache.setInflight(key, undefined);
       }
@@ -864,6 +879,9 @@ export class MCPClient {
         }
       }
 
+      const raw = result;
+      result = this.seen(raw, "call", def.name);
+
       // Tool-level error channel: surfaced as data, NOT thrown (mirrors GraphQL errors[]).
       if (result.isError) rollback?.();
 
@@ -871,11 +889,11 @@ export class MCPClient {
       // `input_required` result is not a result — never cache it.
       // A call that carried files is never cached (its args can hold file data); a result carrying download
       // URLs is cached no longer than the earliest `expiresAt` (experimental files extension).
-      if (readOnly && !isInputRequiredResult(result) && !prepared) {
+      if (readOnly && !isInputRequiredResult(raw) && !prepared) {
         this.cache.write(
           { kind: "toolResult", server, tool: def.name, argsHash: argsHash(args), partition: opts.context?.partition },
           result,
-          { tags: [serverTag(server)], staleTime: capStaleByDownloads(result, cacheTtl(result)), scope: cacheScope(result) },
+          { tags: [serverTag(server)], staleTime: capStaleByDownloads(raw, cacheTtl(raw)), scope: cacheScope(raw) },
         );
       }
 
@@ -1372,43 +1390,21 @@ export class MCPClient {
     return { kind: "task", server, taskId, partition: context?.partition };
   }
 
+  /** One `tasks/get`: caches the snapshot and returns it, both as `answerFilter` leaves them. Errors are the SDK's. */
+  private async fetchTask(conn: ServerConnection, taskId: string, context?: CallContext): Promise<DetailedTask> {
+    const raw = await conn.sdk.request({ method: "tasks/get", params: { taskId } }, GetTaskResultSchema);
+    this.writeTaskSnapshot(conn.name, raw, context);
+    this.refuseUploadRequest(raw.result, conn.name);
+    return this.seen(raw, "task", taskId);
+  }
+
   /** Write a task snapshot: terminal snapshots stay fresh for the retention ttlMs, live ones for a poll beat. */
   private writeTaskSnapshot(server: string, task: Task | DetailedTask, context?: CallContext): void {
     const terminal = TERMINAL_STATUSES.includes(task.status);
-    const pushes = this.taskPushes.get(serializeKey(this.taskKey(server, task.taskId, context)));
-    if (pushes) pushes.newest = ++this.taskSeq;
-    this.cache.write(this.taskKey(server, task.taskId, context), this.files ? withoutUploadRequest(task) : task, {
+    this.cache.write(this.taskKey(server, task.taskId, context), this.seen(this.files ? withoutUploadRequest(task) : task, "task", task.taskId), {
       tags: [serverTag(server)],
       staleTime: terminal ? (task.ttlMs ?? undefined) : (task.pollIntervalMs ?? this.taskPollMs),
     });
-  }
-
-  /** Pushed snapshots that are still in the interceptor chain, per cache key, and when the newest one in the cache arrived. */
-  private readonly taskPushes = new Map<string, { pending: number; newest: number }>();
-  private taskSeq = 0;
-  /**
-   * A pushed `notifications/tasks` snapshot, as the interceptor chain lets it through (`kind: "task"`, `method` and `target`
-   * `notifications/tasks`). One that the chain refuses, or that a newer snapshot overtook meanwhile, is dropped.
-   */
-  private async takeTaskPush(conn: ServerConnection, task: DetailedTask): Promise<void> {
-    const server = conn.name;
-    const key = this.taskKey(server, task.taskId);
-    const id = serializeKey(key);
-    const seq = ++this.taskSeq;
-    const pushes = this.taskPushes.get(id) ?? { pending: 0, newest: 0 };
-    this.taskPushes.set(id, pushes);
-    pushes.pending++;
-    try {
-      const op: Operation = { kind: "task", peer: server, target: "notifications/tasks", method: "notifications/tasks", args: { taskId: task.taskId }, state: {} };
-      const seen = (await this.run(op, async () => task)) as DetailedTask | null | undefined;
-      if (!seen || typeof seen !== "object" || seq < pushes.newest || this.conns.get(server) !== conn) return;
-      pushes.newest = seq;
-      this.cache.write(key, this.files ? withoutUploadRequest(seen) : seen, { tags: [serverTag(server)] });
-    } catch {
-      // refused: nothing is shown
-    } finally {
-      if (--pushes.pending === 0) this.taskPushes.delete(id);
-    }
   }
 
   /**
@@ -1451,11 +1447,14 @@ export class MCPClient {
       CallToolOrTaskResultSchema,
       // Raw request(): the SDK mirrors `x-mcp-header` arguments only inside callTool, so do it here.
       { signal: opts.signal, ...this.defaultRequestOptions, ...(opts.requestOptions ?? {}), ...routingOptions(def.inputSchema, args) },
-    );
+    ).catch((err) => {
+      throw this.seenError(err);
+    });
 
     this.refuseUploadRequest(res, server);
     if (!isTaskShaped(res)) {
       // Server chose synchronous execution — spec says clients MUST handle either.
+      const answer = this.seen(res, "call", def.name);
       const syntheticId = `sync-${++this.syncTaskSeq}`;
       const now = new Date().toISOString();
       const snapshot: Task = { taskId: syntheticId, status: "completed", createdAt: now, lastUpdatedAt: now, ttlMs: null };
@@ -1465,13 +1464,13 @@ export class MCPClient {
         server,
         task: () => this.cache.getSnapshot(this.taskKey(server, syntheticId, opts.context))?.data as Task | undefined,
         subscribe: () => () => {},
-        result: () => Promise.resolve(res as R),
+        result: () => Promise.resolve(answer as R),
         cancel: () => Promise.resolve(),
       };
     }
 
     this.writeTaskSnapshot(server, res, opts.context);
-    return this.makeTaskHandle<R>(conn, res, opts.context);
+    return this.makeTaskHandle<R>(conn, this.seen(res, "task", res.taskId), opts.context);
   }
 
   private makeTaskHandle<R>(conn: ServerConnection, seed: Task, context?: CallContext): TaskHandle<R> {
@@ -1547,15 +1546,6 @@ export class MCPClient {
       }
     };
 
-    const pollOnce = async (): Promise<DetailedTask> => {
-      const task = await conn.sdk.request(
-        { method: "tasks/get", params: { taskId: seed.taskId } },
-        GetTaskResultSchema,
-      );
-      this.writeTaskSnapshot(server, task, context);
-      return task;
-    };
-
     const ensureLoop = (): void => {
       if (loop || settled) return;
       loop = (async () => {
@@ -1564,7 +1554,7 @@ export class MCPClient {
         for (;;) {
           let task: DetailedTask;
           try {
-            task = await pollOnce();
+            task = await this.fetchTask(conn, seed.taskId, context);
           } catch (err) {
             rejectResult(this.toError(err, server, "protocol"));
             settled = true;
@@ -1604,10 +1594,11 @@ export class MCPClient {
     await this.wake(server);
     const conn = this.req(server);
     await this.assertTasksCallable(conn);
-    const task = await conn.sdk.request({ method: "tasks/get", params: { taskId } }, GetTaskResultSchema);
-    this.writeTaskSnapshot(server, task, context);
-    this.refuseUploadRequest(task.result, server);
-    return task;
+    try {
+      return await this.fetchTask(conn, taskId, context);
+    } catch (err) {
+      throw this.seenError(err);
+    }
   }
 
   /**
@@ -1635,9 +1626,9 @@ export class MCPClient {
     const conn = this.req(server);
     await this.assertTasksCallable(conn);
     for (;;) {
-      const task = await conn.sdk.request({ method: "tasks/get", params: { taskId } }, GetTaskResultSchema);
-      this.writeTaskSnapshot(server, task);
-      this.refuseUploadRequest(task.result, server);
+      const task = await this.fetchTask(conn, taskId).catch((err) => {
+        throw this.seenError(err);
+      });
       if (task.status === "completed") return (task.result ?? {}) as R;
       if (task.status === "failed") {
         const e = task.error as { message?: string; code?: number; data?: unknown } | undefined;
@@ -1653,7 +1644,9 @@ export class MCPClient {
     await this.wake(server);
     const conn = this.req(server);
     await this.assertTasksCallable(conn);
-    await conn.sdk.request({ method: "tasks/cancel", params: { taskId } }, CancelTaskResultSchema);
+    await conn.sdk.request({ method: "tasks/cancel", params: { taskId } }, CancelTaskResultSchema).catch((err) => {
+      throw this.seenError(err);
+    });
     await this.getTask(taskId, server, context).catch(() => {});
   }
 
@@ -1722,20 +1715,21 @@ export class MCPClient {
         const fromL2 = await this.l2ReadThrough(key);
         if (fromL2) return fromL2.data as R;
         const meta = this.withMeta(conn, opts.context);
-        const result = (await this.withRetry(() =>
+        const raw = (await this.withRetry(() =>
           conn.sdk.callTool({ name: def.name, arguments: args, ...(meta ? { _meta: meta } : {}) }, {
             signal: abort.signal,
             toolDefinition: def,
             ...this.defaultRequestOptions, ...(opts.requestOptions ?? {}),
           }),
         )) as R;
-        this.refuseUploadRequest(result, server);
+        this.refuseUploadRequest(raw, server);
+        const result = this.seen(raw, "query", def.name);
         const extra = typeof opts.providesTags === "function" ? opts.providesTags(result) : opts.providesTags ?? [];
         const tags = [serverTag(server), ...extra];
-        const scope = cacheScope(result);
-        this.cache.write(key, result, { gcTime: opts.gcTime, staleTime: capStaleByDownloads(result, cacheTtl(result)), tags, scope });
+        const scope = cacheScope(raw);
+        this.cache.write(key, result, { gcTime: opts.gcTime, staleTime: capStaleByDownloads(raw, cacheTtl(raw)), tags, scope });
         // Expiring download URLs stay out of the shared (cross-instance) store.
-        if (downloadsOf(result).length === 0) this.l2WriteThrough(key, result, tags, scope);
+        if (downloadsOf(raw).length === 0) this.l2WriteThrough(key, result, tags, scope);
         return result;
       } catch (err) {
         if (abort.signal.aborted) {
@@ -1745,7 +1739,7 @@ export class MCPClient {
         } else {
           this.cache.setError(key, this.toError(err, server, "protocol"));
         }
-        throw err;
+        throw this.seenError(err);
       } finally {
         this.cache.setInflight(key, undefined);
       }
@@ -1788,14 +1782,19 @@ export class MCPClient {
     if (!s) throw new Error(`No connected server offers prompt "${name}"`);
     const conn = this.req(s);
     const op: Operation = { kind: "prompt", peer: s, target: name, method: "prompts/get", args, context: opts.context, interaction: opts.interaction, state: {} };
-    return this.run(op, (o) => {
+    return this.run(op, async (o) => {
       // MCP prompt arguments are string-valued; coerce so callers can pass numbers/bools.
       const stringArgs = Object.fromEntries(Object.entries(o.args ?? {}).map(([k, v]) => [k, String(v)]));
       const meta = this.withMeta(conn, o.context);
-      return conn.sdk.getPrompt(
-        { name, arguments: stringArgs, ...(meta ? { _meta: meta } : {}), ...mrtrParams(opts.interaction) } as never,
-        opts.interaction ? ({ allowInputRequired: true } as never) : undefined,
-      );
+      try {
+        const raw = await conn.sdk.getPrompt(
+          { name, arguments: stringArgs, ...(meta ? { _meta: meta } : {}), ...mrtrParams(opts.interaction) } as never,
+          opts.interaction ? ({ allowInputRequired: true } as never) : undefined,
+        );
+        return this.seen(raw, "prompt", name);
+      } catch (err) {
+        throw this.seenError(err);
+      }
     }) as ReturnType<ServerConnection["sdk"]["getPrompt"]>;
   }
 
@@ -1853,9 +1852,13 @@ export class MCPClient {
     throw lastErr;
   }
 
+  /** An SDK error as an MCPError, as `answerFilter` leaves it. */
   private toError(err: unknown, server: string, kind: MCPError["kind"]): MCPError {
     if (err instanceof MCPError) return err; // don't re-wrap (scoped/idempotent paths)
+    return this.seenError(this.mapError(err, server, kind));
+  }
 
+  private mapError(err: unknown, server: string, kind: MCPError["kind"]): MCPError {
     // v2 SDK-local errors (string SdkErrorCode). Brand-based hasInstance makes
     // this safe across package copies (client + server in one process).
     if (err instanceof SdkError) {
