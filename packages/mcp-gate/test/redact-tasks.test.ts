@@ -1,4 +1,5 @@
 // `redact` on task snapshots and `input_required` rounds: everything but what routes them is content.
+import { InMemoryTransport, Server } from "@modelcontextprotocol/server";
 import { expect, it, vi } from "vitest";
 import type { Operation } from "@johnhenry/mcp-query";
 import { MockMCPServer } from "@johnhenry/mcp-query/testing";
@@ -61,4 +62,45 @@ it("holds for a tool call through the gate's client", async () => {
   expect(await gate.client.callTool("up.t", {})).toMatchObject({ taskId: "7", status: "ok", content: [{ type: "text", text: X }] });
   await gate.close();
   await up.close();
+});
+
+it("holds for resources/read and prompts/get, through the gate's client and for a consumer over HTTP", async () => {
+  const like = { taskId: "7", status: "ok", _meta: { k: "sk-m" } };
+  const up = {
+    transport: () => {
+      const [c, s] = InMemoryTransport.createLinkedPair();
+      const server = new Server({ name: "up", version: "1" }, { capabilities: { resources: {}, prompts: {} } });
+      server.setRequestHandler("resources/list", () => ({ resources: [{ uri: "mem://a", name: "a" }] }));
+      server.setRequestHandler("resources/read", () => ({ ...like, contents: [{ uri: "mem://a", text: "sk-abc" }] }));
+      server.setRequestHandler("prompts/list", () => ({ prompts: [{ name: "p" }] }));
+      server.setRequestHandler("prompts/get", () => ({ ...like, description: "sk-d", messages: [{ role: "user", content: { type: "text", text: "sk-abc" } }] }));
+      void server.connect(s);
+      return c;
+    },
+  };
+  const gate = await createGate({ upstreams: { up }, redact: [{ pattern: "sk-\\w+" }], audit: () => {} });
+  const http = gate.handler();
+  const V = "2026-07-28";
+  const post = async (method: string, params: Record<string, unknown>, name: string) => {
+    const res = await http.fetch(
+      new Request("http://gate.local/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": V, "mcp-method": method, "mcp-name": name },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: { ...params, _meta: { "io.modelcontextprotocol/protocolVersion": V, "io.modelcontextprotocol/clientCapabilities": {} } } }),
+      }),
+    );
+    return res.text();
+  };
+  const seen = [
+    JSON.stringify(await gate.client.readResource("mem://a", { server: "up" })),
+    JSON.stringify(await gate.client.getPrompt("p", {}, "up")),
+    await post("resources/read", { uri: "mem://a" }, "mem://a"),
+    await post("prompts/get", { name: "up.p" }, "up.p"),
+  ];
+  for (const s of seen) {
+    expect(s).toContain(X);
+    expect(s).not.toContain("sk-");
+  }
+  await http.close();
+  await gate.close();
 });
