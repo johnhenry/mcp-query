@@ -137,14 +137,23 @@ export function redactValue<T = unknown>(rules: RedactRule[], value: T, options?
   return redactDeep(value, compile(rules, options)) as T;
 }
 
-/** The parts of a task snapshot a consumer reads as content. */
-const TASK_CONTENT_FIELDS = ["result", "inputRequests", "error", "statusMessage"] as const;
+const TASK_WORDS = new Set<unknown>(["working", "input_required", "completed", "failed", "cancelled", "task", "complete"]);
+const isTimestamp = (v: unknown) => typeof v === "string" && /^\d{4}-\d\d-\d\dT[\d:.]+(Z|[+-]\d\d:\d\d)$/.test(v);
 
-function redactTask(result: unknown, rules: Compiled[]): unknown {
-  if (!result || typeof result !== "object" || Array.isArray(result)) return result;
-  const out: Record<string, unknown> = { ...(result as Record<string, unknown>) };
-  for (const k of TASK_CONTENT_FIELDS) if (out[k] !== undefined) out[k] = redactDeep(out[k], rules);
-  return out;
+/** What routes a task snapshot or an `input_required` round, as long as it is what it should be. Everything else is content. */
+const ROUTES: Record<string, (v: unknown) => boolean> = {
+  taskId: () => true,
+  // Opaque upstream state, echoed byte for byte on the retry.
+  requestState: () => true,
+  status: (v) => TASK_WORDS.has(v),
+  resultType: (v) => TASK_WORDS.has(v),
+  createdAt: isTimestamp,
+  lastUpdatedAt: isTimestamp,
+};
+
+function redactRouted(result: unknown, rules: Compiled[]): unknown {
+  if (!result || typeof result !== "object" || Array.isArray(result)) return redactDeep(result, rules);
+  return Object.fromEntries(Object.entries(result).map(([k, v]) => [k, Object.hasOwn(ROUTES, k) && ROUTES[k]!(v) ? v : redactDeep(v, rules)]));
 }
 
 /** What routes an event or a subscription and is echoed back byte for byte (cursor, ids), is matched against the policy (names), or is a schema. */
@@ -184,15 +193,9 @@ export function redact(rules: RedactRule[], options?: RedactOptions): RequestInt
     if (op.kind === "skill" || (op.kind === "read" && op.target.startsWith("skill://"))) return result;
     const event = eventOf(op);
     if (event) return redactEvents(result, event.list, compiled);
-    // A tasks-extension result: scrub only what the consumer is shown (the inlined `result` of a completed
-    // task, `inputRequests` of one waiting for input, the error and status text); never the ids and counters
-    // that route it. The same goes for the handle a task-augmented `tools/call` returns.
-    if (op.kind === "task" || isTaskShaped(result)) return redactTask(result, compiled);
-    // An MRTR `input_required` round: redact what the consumer will be shown (`inputRequests`)
-    // but never `requestState` -- it is opaque upstream state echoed byte-for-byte on retry.
-    if (isInputRequiredResult(result)) {
-      return result.inputRequests ? { ...result, inputRequests: redactDeep(result.inputRequests, compiled) } : result;
-    }
+    // A tasks-extension result, the handle a task-augmented `tools/call` returns, or an MRTR `input_required` round:
+    // everything but what routes it. That a result looks like one says nothing about what else is in it.
+    if (op.kind === "task" || isTaskShaped(result) || isInputRequiredResult(result)) return redactRouted(result, compiled);
     return redactDeep(result, compiled);
   };
 }

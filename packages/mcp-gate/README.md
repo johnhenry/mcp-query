@@ -468,8 +468,8 @@ up to `taskResolveMs`) and the consumer receives the final result.
   started the task and `method` = the task method. A declarative policy applies the tool's `deny`/`allow`
   rules (a denied tool cannot be polled) but does not ask for approval again at each poll; a function policy
   sees everything.
-- **Redaction** applies to what the consumer reads: the inlined `result` of a `completed` task, the
-  `inputRequests` of an `input_required` one, `error` and `statusMessage`. Ids, status and timestamps are never rewritten.
+- **Redaction** applies to everything an upstream wrote except what routes the task: id, status and timestamps are never
+  rewritten.
 - **Input requests inside a task** follow the same rules as forwarded MRTR rounds: a URL-mode elicitation is
   judged against `urlElicitation` (fails closed), and the consumer's `tasks/update` answers go through
   `answerPolicy` and `redact` before they reach the upstream (`AnswerInfo.surface` is `"task"`).
