@@ -149,6 +149,8 @@ Uploads bypass the gate by design: the client sends bytes straight to a URL the 
 - The upload refusal is always on. The download stripping and
   argument limits apply only when `experimental.files` is configured, so an unconfigured gate behaves as before.
 - The gate declares nothing to upstreams by default, even with a policy; `upload` / `download` are separate opt-ins.
+- The extension needs protocol 2026-07-28. A `{ command }` or `{ url }` upstream speaks 2025 and gets no download targets, so
+  name the version: `{ transport: () => new StdioClientTransport({ command }), versions: ["2026-07-28"] }`.
 
 ## Other pieces
 
@@ -168,6 +170,17 @@ Uploads bypass the gate by design: the client sends bytes straight to a URL the 
 - Uploads are read fully into memory (no streaming); there is no automatic repeat of a failed `PUT`; range requests for downloads are not used.
 - The draft's open questions (finalize handles, resource support, `omit` origin binding, a failure signal, the download shape, mandatory
   digests) are open upstream and may change the wire shapes. The download shape in particular has not been reviewed by the working group.
-- Behaviour against any real server: not run yet, only the mock fixture. For downloads there is one:
-  [github-mcp-server](https://github.com/github/github-mcp-server/blob/main/docs/feature-flags.md) with its `files_extension` flag returns
-  download targets for files of public repositories. No public server with uploads is known.
+- Uploads were tested only against the mock: no public server is known to offer them.
+
+## Checked against a real server
+
+Downloads were checked on 2027-01-01 with mcp-query 0.12.0 and mcp-gate 0.13.0 against
+[github-mcp-server](https://github.com/github/github-mcp-server/blob/main/docs/feature-flags.md) 2.4.2, run locally over stdio with its
+`files_extension` flag, for a text file and a PNG in a public repository. All of it worked:
+
+- The client got the files byte for byte; `size` and `digest` matched. Without `experimental.files` the server sends the content inline.
+- Through the gate, in library mode and as a gateway, with the host on `allowDownloadHosts`. With the host missing there, the targets
+  were left out and `fetchDownload` refused.
+
+Each target had `name`, `mimeType`, `size`, `digest`, `credentials: "omit"` and a `url` on `raw.githubusercontent.com`, without `expiresAt`
+or `headers`. Not covered: `path` targets, `credentials: "include"`, expiring URLs.
