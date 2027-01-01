@@ -12,9 +12,12 @@
 // object. Deliveries older than 5 minutes are rejected (replay). Unknown signature versions
 // (e.g. the optional asymmetric `v1a,`) are ignored, never trusted. Uses WebCrypto only.
 //
-// This module verifies and classifies a delivery. It does not subscribe, refresh, route by
-// `X-MCP-Subscription-Id`, dedupe on `webhook-id`, or answer a `verification` challenge: those are
-// the receiver's job (and `events/subscribe` itself is not driven by mcp-query yet).
+// `verifyEventWebhook` verifies and classifies a delivery, for a receiver that runs apart from the
+// subscribing client. It does not subscribe, refresh, route by `X-MCP-Subscription-Id`, dedupe on
+// `webhook-id`, or answer a `verification` challenge. `createEventWebhookHandler` is the receiver for
+// `client.events(..., { mode: "webhook" })` in the same process, which does all of that (SDK >= 2.6.0).
+
+import type { MCPClient } from "../core/client.js";
 
 export type WebhookFailure = "missing_header" | "bad_secret" | "bad_timestamp" | "stale" | "bad_signature" | "bad_body";
 
@@ -116,6 +119,27 @@ export async function verifyEventWebhook(opts: VerifyEventWebhookOptions): Promi
   if (type === undefined) return { kind: "event", ...base, payload: payload as never };
   if (type === "gap" || type === "terminated" || type === "verification") return { kind: type, ...base, payload: payload as never };
   throw new WebhookVerificationError("bad_body", `unknown control envelope type ${JSON.stringify(type)}`);
+}
+
+/**
+ * The receiver for `client.events(server, ..., { mode: "webhook" })`: a fetch-style handler to mount at the connection's
+ * `eventsWebhook.url`. It is the MCP SDK's own (signature, age, size, verification challenge, `webhook-id` dedupe) and
+ * follows the connection across reconnects. What it accepts goes through the client's interceptor chain like a pushed
+ * event. While the connection has no SDK Events runtime (not connected yet) it answers 503, which a server retries.
+ */
+export function createEventWebhookHandler(client: MCPClient, server: string): (request: Request) => Promise<Response> {
+  const conn = client.connection(server);
+  if (!conn) throw new TypeError(`unknown server "${server}"`);
+  if (!conn.eventsWebhook) throw new TypeError(`"${server}" has no \`eventsWebhook\` in its connection config`);
+  // Every SDK client (one per connect) has its own extension; each keeps one handler.
+  const handlers = new WeakMap<object, (request: Request) => Promise<Response>>();
+  return async (request) => {
+    const ext = client.connection(server)?.eventsExtension;
+    if (!ext) return new Response(null, { status: 503 });
+    let handler = handlers.get(ext);
+    if (!handler) handlers.set(ext, (handler = ext.createWebhookHandler()));
+    return handler(request);
+  };
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────────

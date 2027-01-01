@@ -11,7 +11,7 @@ import { DrillDown } from "./components/DrillDown.js";
 import { ActivityStream } from "./components/ActivityStream.js";
 import { ControlBar } from "./components/ControlBar.js";
 import type { ActivityStore } from "./lib/activity.js";
-import { saveServers, type ServerEntry, DEFAULT_SERVERS } from "./lib/serverConfig.js";
+import { saveServers, versionsFor, type ServerEntry, DEFAULT_SERVERS } from "./lib/serverConfig.js";
 
 export function Cockpit({
   client,
@@ -44,7 +44,7 @@ export function Cockpit({
       setRoster(next);
       saveServers(next);
       // Dial it live; failure is isolated (tile will show the failed state).
-      void client.addServer(entry.name, { transport: newProxyTransport(entry) }).catch(() => {});
+      void client.addServer(entry.name, { transport: newProxyTransport(entry), versions: versionsFor(entry) }).catch(() => {});
     },
     [client, roster, setRoster],
   );
@@ -83,7 +83,7 @@ export function Cockpit({
 
         <aside className="cockpit__side">
           {selected && connections.includes(selected) ? (
-            <DrillDown client={client} server={selected} />
+            <DrillDown key={selected} client={client} server={selected} />
           ) : (
             <section className="drill drill--empty">
               <p className="muted">Select a tile to inspect its tools and start watching read-only ones.</p>

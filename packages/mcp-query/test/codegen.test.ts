@@ -1,9 +1,10 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import ts from "typescript";
-import { jsonSchemaToTS, generateToolTypes, generatePromptTypes, generateTemplateTypes } from "../src/codegen/generate.js";
+import { jsonSchemaToTS, generateEventTypes, generateToolTypes, generatePromptTypes, generateTemplateTypes } from "../src/codegen/generate.js";
 import { generateFromClient } from "../src/codegen/cli.js";
 import { Client } from "@modelcontextprotocol/client";
 import { MockMCPServer } from "../src/testing/mockServer.js";
@@ -31,6 +32,19 @@ describe("jsonSchemaToTS", () => {
     });
     expect(out).toContain("title: string;");
     expect(out).toContain("count?: number;");
+  });
+
+  it("maps a list of types to a union, and const to its literal", () => {
+    expect(jsonSchemaToTS({ type: ["string", "null"] })).toBe("string | null");
+    expect(jsonSchemaToTS({ type: ["integer", "number"] })).toBe("number");
+    expect(jsonSchemaToTS({ const: "P1" })).toBe('"P1"');
+    expect(jsonSchemaToTS({ type: ["array", "null"], items: { type: "string" } })).toBe("Array<string> | null");
+  });
+
+  it("a schema that says nothing usable is unknown, and never breaks the module", () => {
+    expect(jsonSchemaToTS({ anyOf: [] })).toBe("unknown");
+    const odd = { type: "object", properties: { a: null, b: true, c: false, d: { type: "string", description: 7 } }, required: null } as never;
+    expect(jsonSchemaToTS(odd)).toBe("{\n  a?: unknown;\n  b?: unknown;\n  c?: never;\n  d?: string;\n}");
   });
 
   it("maps anyOf to a union", () => {
@@ -127,7 +141,86 @@ describe("generateTemplateTypes", () => {
   });
 });
 
+/** Compile `source` under --strict, next to the package so its imports resolve; returns the error messages. */
+function compile(source: string): string[] {
+  const file = fileURLToPath(new URL("./__generated-events.ts", import.meta.url)); // never written: served from memory
+  const options: ts.CompilerOptions = { strict: true, noEmit: true, skipLibCheck: true, target: ts.ScriptTarget.ES2022, lib: ["lib.es2023.d.ts", "lib.dom.d.ts"], jsx: ts.JsxEmit.ReactJSX, moduleResolution: ts.ModuleResolutionKind.NodeNext, module: ts.ModuleKind.NodeNext };
+  const host = ts.createCompilerHost(options);
+  const { getSourceFile, fileExists } = host;
+  host.fileExists = (f) => f === file || fileExists(f);
+  host.getSourceFile = (f, ...rest) => (f === file ? ts.createSourceFile(f, source, ts.ScriptTarget.ES2022) : getSourceFile(f, ...rest));
+  return ts
+    .getPreEmitDiagnostics(ts.createProgram([file], options, host))
+    .filter((d) => d.file?.fileName === file)
+    .map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n"));
+}
+
+const EVENT_TYPES = [
+  {
+    name: "incident.created",
+    description: "An incident */ was opened",
+    inputSchema: { type: "object", properties: { severity: { enum: ["P1", "P2"] } } },
+    payloadSchema: { type: "object", properties: { id: { type: "string" }, owner: { type: ["string", "null"] } }, required: ["id", "owner"] },
+  },
+  { name: "deploy.done" },
+];
+
+describe("generateEventTypes", () => {
+  const code = generateEventTypes(EVENT_TYPES as never);
+
+  it("emits args from inputSchema and data from payloadSchema, and nothing without event types", () => {
+    expect(code).toContain('export type EventName = "deploy.done" | "incident.created";');
+    expect(code).toContain("owner: string | null;");
+    expect(code).toMatch(/"deploy\.done": \{\n {4}args: Record<string, unknown>;\n {4}data: Record<string, unknown>;/);
+    expect(generateEventTypes([])).toBe("");
+  });
+
+  it("takes the first of two events with one name, and a description only if it is a string", () => {
+    const two = generateEventTypes([{ name: "e", description: { x: 1 }, payloadSchema: { type: "object", properties: { a: { anyOf: [] } } } }, { name: "e", description: "second" }] as never);
+    expect(two).toContain('export type EventName = "e";');
+    expect(two).toContain("a?: unknown;");
+    expect(two).not.toMatch(/second|\/\*\*/);
+  });
+
+  it("types the data of an event through createTypedHooks, and refuses a wrong field", () => {
+    const use = (body: string) => `${code}
+import { createTypedHooks } from "../src/react/index.js";
+const { useEvents } = createTypedHooks<Record<never, never>, GeneratedEventMap>();
+export function use() {
+  const r = useEvents("ops", "incident.created", { severity: "P1" }, { onEvent: (e) => void (e.data.owner satisfies string | null) });
+  const first = r.events[0]!;
+  ${body}
+}
+export const d: EventData<"incident.created"> = { id: "a", owner: null };
+`;
+    expect(compile(use("return first.data.id satisfies string;"))).toEqual([]);
+    expect(compile(use("return first.data.nope;")).join()).toContain("nope");
+    expect(compile(use('return useEvents("ops", "incident.created", { severity: "P9" });')).join()).toContain("P9");
+  }, 120_000);
+});
+
 describe("generateFromClient", () => {
+  it("adds the event types of every events/list page on a 2026-07-28 connection", async () => {
+    const mock = new MockMCPServer({ tools: [{ name: "t" }], events: { types: EVENT_TYPES as never, listPageSize: 1 } });
+    const client = new Client({ name: "t", version: "0" }, { capabilities: {}, versionNegotiation: { mode: { pin: "2026-07-28" } } });
+    await client.connect(mock.transport());
+    const code = await generateFromClient(client);
+    expect(code).toContain("GeneratedEventMap");
+    expect(code).toContain('"incident.created"');
+    expect(code).toContain('"deploy.done"');
+    expect(mock.events!.listCalls).toBe(2);
+    await client.close();
+  });
+
+  it("leaves event types out with a note when events/list fails", async () => {
+    const note = vi.spyOn(console, "error").mockImplementation(() => {});
+    const request = () => Promise.reject(new Error("no such method"));
+    const code = await generateFromClient({ getServerCapabilities: () => ({ extensions: { "io.modelcontextprotocol/events": {} } }), request } as never);
+    expect(code).not.toContain("GeneratedEventMap");
+    expect(note.mock.calls.join()).toMatch(/events\/list failed \(no such method\).*--negotiate auto/);
+    note.mockRestore();
+  });
+
   it("drains a paginated tools/list and generates all tool names", async () => {
     const mock = new MockMCPServer({
       tools: Array.from({ length: 12 }, (_, i) => ({

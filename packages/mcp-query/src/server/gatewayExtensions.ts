@@ -483,6 +483,7 @@ export function installExtensionHandlers(h: ExtensionHost): void {
         const answer = await client.forward(target, method, wire, {
           kind: "extension",
           target: method,
+          ...(method.startsWith("events/") ? { args: eventArgs(wire) } : {}),
           ...(inputSchema !== undefined ? { inputSchema } : {}),
           context: contextOf(meta, declared, client.connection(target), routingFromBody(method, wire, inputSchema)),
           ...manual(target),
@@ -492,6 +493,12 @@ export function installExtensionHandlers(h: ExtensionHost): void {
       }) as never);
     }
   }
+}
+
+/** What a policy may read of an `events/*` request: which event, its arguments and the callback URL. Never the webhook secret. */
+function eventArgs(wire: Record<string, unknown>): Record<string, unknown> {
+  const url = (wire.delivery as { url?: unknown } | null | undefined)?.url;
+  return { ...(wire.name !== undefined ? { name: wire.name } : {}), ...(wire.arguments !== undefined ? { arguments: wire.arguments } : {}), ...(url !== undefined ? { deliveryUrl: url } : {}) };
 }
 
 // ── tasks in tools/call ─────────────────────────────────────────────────────────

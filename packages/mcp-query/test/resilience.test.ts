@@ -3,6 +3,7 @@ import { MCPClient } from "../src/core/client.js";
 import { MockMCPServer } from "../src/testing/mockServer.js";
 import { circuitBreaker, CircuitOpenError } from "../src/server/circuitBreaker.js";
 import { rateLimit } from "../src/server/rateLimit.js";
+import type { Operation } from "../src/core/interceptors.js";
 import { MetricsCollector } from "../src/metrics/index.js";
 
 describe("circuitBreaker", () => {
@@ -175,5 +176,19 @@ describe("MetricsCollector", () => {
     expect(prom).toContain('mcpquery_requests_total{server="s",op="call"} 2');
     expect(prom).toContain("mcpquery_request_duration_ms_bucket");
     await client.close();
+  });
+});
+
+describe("rateLimit.dropServer", () => {
+  it("lets the operations waiting for a slot go on instead of leaving them pending forever", async () => {
+    const rl = rateLimit({ concurrency: 1 });
+    const op = () => ({ kind: "call", peer: "s", target: "t", state: {} }) as Operation;
+    let free!: () => void;
+    const first = rl.interceptor(op(), () => new Promise<void>((r) => (free = r)));
+    const second = rl.interceptor(op(), async () => "went on");
+    rl.dropServer("s");
+    await expect(second).resolves.toBe("went on");
+    free();
+    await first;
   });
 });

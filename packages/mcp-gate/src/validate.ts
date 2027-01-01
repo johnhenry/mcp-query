@@ -142,15 +142,17 @@ export function validateGateUpstream(name: string, up: unknown): void {
 function validatePolicy(policy: unknown): void {
   if (typeof policy === "function") return;
   if (!isRecord(policy)) fail(`"policy" must be a function or a rules object (got ${typeOf(policy)})`);
-  checkKeys(policy, ["allow", "deny", "approve", "denyDestructive", "skills"], "policy");
+  checkKeys(policy, ["allow", "deny", "approve", "denyDestructive", "skills", "events"], "policy");
   checkType(policy, "allow", "an array of glob strings", isStringArray, "policy");
   checkType(policy, "deny", "an array of glob strings", isStringArray, "policy");
   checkType(policy, "approve", "an array of glob strings", isStringArray, "policy");
   checkType(policy, "denyDestructive", "a boolean", aBoolean, "policy");
-  if (policy.skills !== undefined) {
-    if (!isRecord(policy.skills)) fail(`"policy.skills" must be an object { allow?, deny?, approve? } (got ${typeOf(policy.skills)})`);
-    checkKeys(policy.skills, ["allow", "deny", "approve"], "policy.skills");
-    for (const key of ["allow", "deny", "approve"]) checkType(policy.skills, key, "an array of glob strings", isStringArray, "policy.skills");
+  for (const part of ["skills", "events"]) {
+    const rules = policy[part];
+    if (rules === undefined) continue;
+    if (!isRecord(rules)) fail(`"policy.${part}" must be an object { allow?, deny?, approve? } (got ${typeOf(rules)})`);
+    checkKeys(rules, ["allow", "deny", "approve"], `policy.${part}`);
+    for (const key of ["allow", "deny", "approve"]) checkType(rules, key, "an array of glob strings", isStringArray, `policy.${part}`);
   }
 }
 
@@ -287,7 +289,7 @@ function validateCodeMode(v: unknown): void {
  */
 export function validateGateConfig(config: unknown): asserts config is GateConfig {
   if (!isRecord(config)) fail(`expected a GateConfig object (got ${typeOf(config)})`);
-  checkKeys(config, ["upstreams", "policy", "approval", "redact", "rateLimit", "circuitBreaker", "namespace", "builtinSkills", "codeMode", "audit", "clientInfo", "partitionFrom", "inboundAuth", "interactions", "interactionTimeoutMs", "urlElicitation", "answerPolicy", "extensions", "card", "experimental"], "GateConfig");
+  checkKeys(config, ["upstreams", "policy", "approval", "redact", "rateLimit", "circuitBreaker", "namespace", "builtinSkills", "codeMode", "audit", "clientInfo", "eventsSdk", "partitionFrom", "inboundAuth", "interactions", "interactionTimeoutMs", "urlElicitation", "answerPolicy", "extensions", "card", "experimental"], "GateConfig");
 
   if (config.upstreams === undefined) fail(`missing required key "upstreams"`);
   if (!isRecord(config.upstreams)) fail(`"upstreams" must be an object of name → upstream (got ${typeOf(config.upstreams)})`);
@@ -297,8 +299,9 @@ export function validateGateConfig(config: unknown): asserts config is GateConfi
   if (config.codeMode !== undefined) validateCodeMode(config.codeMode);
   if (config.policy !== undefined) validatePolicy(config.policy);
   if (config.approval !== undefined) validateApproval(config.approval);
-  if (isRecord(config.policy) && config.policy.approve !== undefined && (config.policy.approve as unknown[]).length > 0 && config.approval === undefined) {
-    fail(`"policy.approve" rules need an "approval" config (a broker and/or handler) to decide them — without one, approvals could never resolve`);
+  const asks = isRecord(config.policy) ? ([["policy.approve", config.policy.approve], ["policy.events.approve", (config.policy.events as { approve?: unknown } | undefined)?.approve]] as const) : [];
+  for (const [where, rules] of asks) if ((rules as unknown[] | undefined)?.length && config.approval === undefined) {
+    fail(`"${where}" rules need an "approval" config (a broker and/or handler) to decide them — without one, approvals could never resolve`);
   }
   if (config.redact !== undefined) validateRedact(config.redact);
   if (config.extensions !== undefined) validateExtensions(config.extensions);
@@ -331,7 +334,8 @@ export function validateGateConfig(config: unknown): asserts config is GateConfi
 
   if (config.rateLimit !== undefined) {
     if (!isRecord(config.rateLimit)) fail(`"rateLimit" must be an object (got ${typeOf(config.rateLimit)})`);
-    checkKeys(config.rateLimit, ["concurrency", "keyFn"], "rateLimit");
+    checkKeys(config.rateLimit, ["concurrency", "keyFn", "eventsPerMinute"], "rateLimit");
+    checkType(config.rateLimit, "eventsPerMinute", "an integer of at least 1", (n) => Number.isInteger(n) && (n as number) >= 1, "rateLimit");
     checkType(config.rateLimit, "concurrency", "a number", aNumber, "rateLimit");
     checkType(config.rateLimit, "keyFn", "a function", aFunction, "rateLimit");
   }
@@ -344,6 +348,7 @@ export function validateGateConfig(config: unknown): asserts config is GateConfi
   checkType(config, "namespace", "a boolean", aBoolean, "GateConfig");
   checkType(config, "audit", "a function", aFunction, "GateConfig");
   checkType(config, "partitionFrom", "a function", aFunction, "GateConfig");
+  checkType(config, "eventsSdk", "a function", aFunction, "GateConfig");
   checkType(config, "inboundAuth", "a boolean or { required?, principal? }", (v) => typeof v === "boolean" || isRecord(v), "GateConfig");
   if (config.clientInfo !== undefined) {
     if (!isRecord(config.clientInfo)) fail(`"clientInfo" must be an object (got ${typeOf(config.clientInfo)})`);

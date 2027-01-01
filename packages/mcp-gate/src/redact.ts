@@ -4,6 +4,7 @@
 // the one piece the gate adds beyond mcp-query's stock interceptors.
 
 import { isInputRequiredResult, isTaskShaped, type RequestInterceptor } from "@johnhenry/mcp-query";
+import { eventOf } from "./config.js";
 
 export interface RedactRule {
   /** A RegExp (use the `g` flag) or a string compiled to a global RegExp. */
@@ -146,6 +147,25 @@ function redactTask(result: unknown, rules: Compiled[]): unknown {
   return out;
 }
 
+/** What routes an event or a subscription and is echoed back byte for byte (cursor, ids), is matched against the policy (names), or is a schema. */
+const EVENT_ROUTING = ["eventId", "name", "timestamp", "cursor"] as const;
+const EVENT_TYPE_ROUTING = ["name", "delivery", "inputSchema", "payloadSchema"] as const;
+const EVENT_ENVELOPE_ROUTING = ["id", "cursor", "nextCursor", "refreshBefore"] as const;
+
+function redactExcept(value: unknown, skip: readonly string[], rules: Compiled[]): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return redactDeep(value, rules);
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, skip.includes(k) ? v : redactDeep(v, rules)]));
+}
+
+/** An `events/*` result: `data` (and everything else an upstream wrote) is content; the routing fields are not. */
+function redactEvents(result: unknown, list: boolean, rules: Compiled[]): unknown {
+  const each = (items: unknown[]) => items.map((e) => redactExcept(e, list ? EVENT_TYPE_ROUTING : EVENT_ROUTING, rules));
+  if (Array.isArray(result)) return each(result);
+  if (!result || typeof result !== "object") return redactDeep(result, rules);
+  const { events, ...envelope } = result as { events?: unknown };
+  return { ...(redactExcept(envelope, EVENT_ENVELOPE_ROUTING, rules) as object), ...(events === undefined ? {} : { events: Array.isArray(events) ? each(events) : redactDeep(events, rules) }) };
+}
+
 export function redact(rules: RedactRule[], options?: RedactOptions): RequestInterceptor {
   const compiled = compile(rules, options);
   return async (op, next) => {
@@ -162,6 +182,8 @@ export function redact(rules: RedactRule[], options?: RedactOptions): RequestInt
     // bytes, so a rewrite would break verification for everyone downstream. Policy may allow, deny or
     // hold a whole skill for approval; it never edits one. (A skill file read as a plain resource is the same file.)
     if (op.kind === "skill" || (op.kind === "read" && op.target.startsWith("skill://"))) return result;
+    const event = eventOf(op);
+    if (event) return redactEvents(result, event.list, compiled);
     // A tasks-extension result: scrub only what the consumer is shown (the inlined `result` of a completed
     // task, `inputRequests` of one waiting for input, the error and status text); never the ids and counters
     // that route it. The same goes for the handle a task-augmented `tools/call` returns.

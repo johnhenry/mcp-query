@@ -76,6 +76,11 @@ widget**: pick args (a schema-driven form) and an interval, and it calls the too
 `useToolResult({ refetchInterval })`, rendering each result with the shared `ResultView`.
 Mutating tools are shown but not auto-watched (cockpit is observe-first).
 
+If the server offers the **events extension**, its event types are listed below the tools. Follow one and `useEvents`
+polls it and shows the newest events as they arrive, with its state, gaps and malformed events. Events need protocol
+2026-07-28, which the cockpit offers only to servers added with **try 2026-07-28** checked. The event data is shown as
+text: it comes from outside systems.
+
 ### 3. Activity stream — live, filterable log
 
 Newest-first. Two sources are merged in `src/lib/activity.ts`:
@@ -141,6 +146,7 @@ required for the default experience.
 
 - **`test/helpers.test.ts`** — pure helpers: the `health → tile-status` mapping, the
   rolling latency history + SVG sparkline geometry, and the activity filter.
+- **`test/events-tile.test.tsx`** — the events tile against a mock server: list, follow, stop.
 - **`test/integration.test.ts`** — two `MockMCPServer`s ("mcp-query/testing") behind one
   `MCPClient` over `InMemoryTransport`, asserting tile data (state + capability counts +
   health→status), read-only tool detection, and that the `ActivityStore` captures the

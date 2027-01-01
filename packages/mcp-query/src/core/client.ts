@@ -181,7 +181,7 @@ export interface MCPClientConfig {
   skillsSdk?: SkillsSdkLoader;
   /**
    * Opt-in (default OFF): push delivery for events (`client.events(..., { mode: "stream" })`), on the
-   * SDK's own Events runtime. Pass `() => import("@modelcontextprotocol/client/ext/events")` (SDK >= 2.6.0).
+   * SDK's own Events runtime, and webhook delivery (`mode: "webhook"`). Pass `() => import("@modelcontextprotocol/client/ext/events")` (SDK >= 2.6.0).
    * Every connection then declares the `io.modelcontextprotocol/events` extension in its client
    * capabilities. Without it nothing changes on the wire and `mode: "stream"` rejects; polling never
    * uses it. If the loader fails, connections still come up and only `mode: "stream"` reports why.
@@ -921,7 +921,7 @@ export class MCPClient {
     const sdkCode = (e.data as { sdkCode?: unknown } | undefined)?.sdkCode;
     const answered =
       err instanceof ProtocolError ? err.code !== -32602
-      : err instanceof SdkError ? sdkCode === SdkErrorCode.NotConnected || e.kind === "protocol" // never sent, or an answer the SDK refused
+      : err instanceof SdkError ? sdkCode === SdkErrorCode.NotConnected || (e.kind === "protocol" && sdkCode !== SdkErrorCode.ClientHttpUnexpectedContent) // never sent, or an answer the SDK refused (an HTML page is no answer)
       : err instanceof MCPError || (err as Error | null)?.name === "UnauthorizedError";
     if (answered) return e;
     return new MCPError(e.kind, `${e.message} (the files were uploaded, but the outcome of the call is unknown: the tool may have run; check before calling it again)`, server, e.code, { files: "outcome-unknown", ...(typeof e.data === "object" ? e.data : {}) });
@@ -1195,9 +1195,13 @@ export class MCPClient {
     // `kind: "event"`, one `events/list` operation per server. With no server, a server whose list is
     // denied or fails is left out and reported to `onError`, like any failed server.
     const one = (name: string): Promise<ServerEventType[]> =>
-      this.run({ kind: "event", peer: name, target: "events", method: "events/list", context: opts.context, state: {} }, (o) =>
-        this.eventsCtl.list(name, { ...opts, context: o.context }),
-      ) as Promise<ServerEventType[]>;
+      this.keepEventView(
+        name,
+        opts.context,
+        this.run({ kind: "event", peer: name, target: "events", method: "events/list", context: opts.context, state: {} }, (o) =>
+          this.eventsCtl.list(name, { ...opts, context: o.context }),
+        ) as Promise<ServerEventType[]>,
+      );
     if (server !== undefined) return one(server);
     const targets = this.connections().filter((c) => c.supports("events"));
     const settled = await Promise.allSettled(targets.map((c) => one(c.name)));
@@ -1209,11 +1213,40 @@ export class MCPClient {
     return out;
   }
 
+  /** With interceptors, the last `listEvents` outcome per server as they let it through: the cache holds the raw listing. */
+  private eventViews = new Map<string, { types: ServerEventType[]; error?: MCPError }>();
+  private keepEventView(server: string, context: CallContext | undefined, listing: Promise<ServerEventType[]>): Promise<ServerEventType[]> {
+    if (!this.interceptors.length || context?.partition !== undefined || context?.meta !== undefined) return listing;
+    const keep = (types: ServerEventType[], error?: MCPError) => {
+      const before = this.eventViews.get(server);
+      if (before && before.error?.message === error?.message && argsHash(before.types) === argsHash(types)) return;
+      this.eventViews.set(server, { types, ...(error ? { error } : {}) });
+      this.bumpServerState();
+    };
+    return listing.then(
+      (types) => (keep(types), types),
+      (err) => {
+        keep([], this.toError(err, server, "protocol"));
+        throw err;
+      },
+    );
+  }
   /**
-   * Subscribe to one event type (`events/poll` loop, or `events/stream` with `mode: "stream"` and `eventsSdk`). Returns at once with a subscribable
+   * @internal What the hooks show of `server`'s event types: the last listing as the interceptor chain vetted it
+   * (`undefined` until then, so nothing is shown that no interceptor has seen). `null` without interceptors: read the cache.
+   */
+  eventTypesView(server: string): { types: ServerEventType[]; error?: MCPError } | undefined | null {
+    return this.interceptors.length ? this.eventViews.get(server) : null;
+  }
+
+  /**
+   * Subscribe to one event type (`events/poll` loop, or with `eventsSdk` `events/stream` for `mode: "stream"` and
+   * `events/subscribe` for `mode: "webhook"`). Returns at once with a subscribable
    * (`subscribe` / `getSnapshot` / `close`); it resumes from its last cursor after a reconnect,
    * honours the server's poll interval, dedupes on `eventId` and reports `truncated` as a gap.
-   * Each poll, and each pushed event, is a `kind: "event"` operation through the interceptor chain.
+   * Each poll, each pushed event, the error that ends a stream (`method: "notifications/events/terminated"`) and a
+   * webhook's reported health (`"notifications/events/delivery_status"`) is a `kind: "event"` operation through the
+   * interceptor chain.
    */
   events(server: string, name: string, input: Record<string, unknown> = {}, opts: EventsOpts = {}): EventSubscription {
     return this.eventsCtl.open(server, name, input, opts);
@@ -1625,6 +1658,7 @@ export class MCPClient {
     this.conns.delete(name);
     this.serverHandlers.delete(name);
     for (const k of [...this.views.keys()]) if (k.startsWith(`${name}\0`)) (this.views.delete(k), this.viewGen.delete(k));
+    this.eventViews.delete(name);
     this.cache.markStaleByServer(name);
     this.bumpServerState();
   }

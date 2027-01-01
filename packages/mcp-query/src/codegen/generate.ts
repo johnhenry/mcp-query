@@ -10,6 +10,7 @@ export interface JSONSchema {
   required?: string[];
   items?: JSONSchema;
   enum?: unknown[];
+  const?: unknown;
   anyOf?: JSONSchema[];
   oneOf?: JSONSchema[];
   additionalProperties?: boolean | JSONSchema;
@@ -29,6 +30,16 @@ export interface PromptLike {
   arguments?: Array<{ name: string; required?: boolean; description?: string }>;
 }
 
+/** An entry of `events/list` (events extension). */
+export interface EventLike {
+  name: string;
+  description?: string;
+  /** The subscription arguments. */
+  inputSchema?: JSONSchema;
+  /** `data` of a delivered event. */
+  payloadSchema?: JSONSchema;
+}
+
 export interface TemplateLike {
   name: string;
   uriTemplate: string;
@@ -36,13 +47,19 @@ export interface TemplateLike {
 
 /** Convert a single JSON Schema node to a TS type expression. */
 export function jsonSchemaToTS(schema: JSONSchema | undefined, indent = 0): string {
-  if (!schema) return "unknown";
-  if (schema.enum) return schema.enum.map((v) => JSON.stringify(v)).join(" | ") || "never";
-  if (schema.anyOf) return schema.anyOf.map((s) => jsonSchemaToTS(s, indent)).join(" | ");
-  if (schema.oneOf) return schema.oneOf.map((s) => jsonSchemaToTS(s, indent)).join(" | ");
+  // A schema comes from the server: `true`, `null` or nonsense promises nothing.
+  if (!schema || typeof schema !== "object") return (schema as unknown) === false ? "never" : "unknown";
+  if (schema.const !== undefined) return JSON.stringify(schema.const);
+  if (Array.isArray(schema.enum)) return schema.enum.map((v) => JSON.stringify(v)).join(" | ") || "never";
+  if (Array.isArray(schema.anyOf) && schema.anyOf.length) return schema.anyOf.map((s) => jsonSchemaToTS(s, indent)).join(" | ");
+  if (Array.isArray(schema.oneOf) && schema.oneOf.length) return schema.oneOf.map((s) => jsonSchemaToTS(s, indent)).join(" | ");
 
-  const type = Array.isArray(schema.type) ? schema.type[0] : schema.type;
-  switch (type) {
+  if (schema.type === undefined && !schema.properties && (schema.anyOf || schema.oneOf)) return "unknown"; // an empty or broken list
+  if (Array.isArray(schema.type)) {
+    const union = schema.type.map((type) => jsonSchemaToTS({ ...schema, type }, indent));
+    return [...new Set(union)].join(" | ") || "unknown";
+  }
+  switch (schema.type) {
     case "string":
       return "string";
     case "number":
@@ -69,13 +86,18 @@ function objectToTS(schema: JSONSchema, indent: number): string {
   }
   const pad = "  ".repeat(indent + 1);
   const closePad = "  ".repeat(indent);
-  const required = new Set(schema.required ?? []);
+  const required = new Set(Array.isArray(schema.required) ? schema.required : []);
   const lines = Object.entries(props).map(([key, sub]) => {
     const optional = required.has(key) ? "" : "?";
-    const doc = sub.description ? `${pad}/** ${sub.description.replace(/\*\//g, "*\\/")} */\n` : "";
+    const doc = docComment(sub?.description, pad);
     return `${doc}${pad}${tsKey(key)}${optional}: ${jsonSchemaToTS(sub, indent + 1)};`;
   });
   return `{\n${lines.join("\n")}\n${closePad}}`;
+}
+
+/** A doc comment line, or nothing without a description (or with one that is no string). */
+function docComment(description: unknown, pad: string): string {
+  return typeof description === "string" && description ? `${pad}/** ${description.replace(/\*\//g, "*\\/")} */\n` : "";
 }
 
 function tsKey(key: string): string {
@@ -118,7 +140,7 @@ export function generateToolTypes(tools: ToolLike[], opts: { banner?: boolean } 
 
   const entries = sorted
     .map((t) => {
-      const doc = t.description ? `  /** ${t.description.replace(/\*\//g, "*\\/")} */\n` : "";
+      const doc = docComment(t.description, "  ");
       return `${doc}  ${JSON.stringify(t.name)}: {\n    args: ${jsonSchemaToTS(t.inputSchema, 2)};\n    result: ${resultToTS(t.outputSchema)};\n  };`;
     })
     .join("\n");
@@ -149,6 +171,30 @@ export function generatePromptTypes(prompts: PromptLike[]): string {
   return `export interface GeneratedPromptMap {\n${entries}\n}\n\nexport type PromptName = ${sorted
     .map((p) => JSON.stringify(p.name))
     .join(" | ")};\n`;
+}
+
+/**
+ * Emit a GeneratedEventMap: each event type → its subscription `args` (from `inputSchema`) and the `data` of a delivered
+ * event (from `payloadSchema`; `Record<string, unknown>` without one). The types say what the server promises: events
+ * are not checked against `payloadSchema` at run time.
+ */
+export function generateEventTypes(events: EventLike[]): string {
+  if (!events.length) return "";
+  // A name listed twice: the first entry counts, as it does for `client.events`.
+  const sorted = events.filter((e, i) => events.findIndex((x) => x.name === e.name) === i).sort((a, b) => a.name.localeCompare(b.name));
+  const loose: JSONSchema = { type: "object" };
+  const entries = sorted
+    .map((e) => {
+      const doc = docComment(e.description, "  ");
+      return `${doc}  ${JSON.stringify(e.name)}: {\n    args: ${jsonSchemaToTS(e.inputSchema ?? loose, 2)};\n    data: ${jsonSchemaToTS(e.payloadSchema ?? loose, 2)};\n  };`;
+    })
+    .join("\n");
+  return (
+    `export interface GeneratedEventMap {\n${entries}\n}\n\n` +
+    `export type EventName = ${sorted.map((e) => JSON.stringify(e.name)).join(" | ")};\n\n` +
+    `export type EventArgs<N extends EventName> = GeneratedEventMap[N]["args"];\n` +
+    `export type EventData<N extends EventName> = GeneratedEventMap[N]["data"];\n`
+  );
 }
 
 /** Emit a union of resource-template URIs. */

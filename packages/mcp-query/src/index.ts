@@ -68,7 +68,7 @@ export { eventsTag } from "./core/events.js";
 export type { EventGap, EventRejection, EventSubscription, EventsOpts, EventsSnapshot, EventsStatus, ListEventsOpts, ServerEventType } from "./core/events.js";
 export { sdkSupportsEventMethods } from "./core/eventsProbe.js";
 export { EVENTS_STREAM_MIN_SDK } from "./core/eventsSdk.js";
-export type { EventsSdk, EventsSdkLoader, SdkEventsExtension, SdkEventSubscription } from "./core/eventsSdk.js";
+export type { EventsSdk, EventsSdkLoader, EventsWebhookConfig, SdkDeliveryStatus, SdkEventsExtension, SdkEventSubscription } from "./core/eventsSdk.js";
 export { memorySessionStore, webStorageSessionStore } from "./core/sessionStore.js";
 export type { SessionStore, PersistedSession, StorageLike } from "./core/sessionStore.js";
 export { Router, AmbiguousCapability, CapabilityNotFound } from "./core/router.js";

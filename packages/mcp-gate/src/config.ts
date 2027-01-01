@@ -15,7 +15,7 @@
 // condition, which points `.` at an entry that never reaches ./upstream.ts at all.
 
 import type { AuthzRequest, AuthzVerdict } from "@johnhenry/mcp-query/server";
-import type { ConnectionConfig, ClientInfo, CallAuditEntry, InteractionBroker, CallContext, Operation } from "@johnhenry/mcp-query";
+import type { ConnectionConfig, ClientInfo, CallAuditEntry, InteractionBroker, CallContext, EventsSdkLoader, Operation } from "@johnhenry/mcp-query";
 import type { RedactRule } from "./redact.js";
 import type { GatewayInteractions, GatewayExtensions } from "@johnhenry/mcp-query/server";
 import type { UrlElicitationPolicy } from "./interaction.js";
@@ -79,6 +79,14 @@ export interface GatePolicyRules {
    * `skills/list` when denied or outside `allow`; an approve-gated skill is listed and held at `get` / file read.
    */
   skills?: { allow?: string[]; deny?: string[]; approve?: string[] };
+  /**
+   * Events (`io.modelcontextprotocol/events`): which event types may be subscribed to. Globs match `server.<event name>`
+   * (`ops.incident.*`). They add to the general rules: an event is denied by `deny` or `events.deny`; then `events.allow`
+   * must match, or `allow` where there is no `events.allow`; then `events.approve` or `approve` asks a person, once for a
+   * subscription and not at each poll. Denied types are hidden from `events/list`. With `events` set, the same holds for
+   * `events/*` requests passed through (`extensions.passthrough`); without it only `deny` applies to those.
+   */
+  events?: { allow?: string[]; deny?: string[]; approve?: string[] };
 }
 
 /** What an approver (the `approval.handler`, or the UI behind the broker) is shown. */
@@ -244,7 +252,16 @@ export interface GateConfig {
    * `x-mcp-header` values taken from the verified request body), so a deployment can bucket by
    * tool or by a header-mirrored argument without parsing anything itself.
    */
-  rateLimit?: { concurrency?: number; keyFn?: (op: Operation) => string };
+  rateLimit?: {
+    concurrency?: number;
+    keyFn?: (op: Operation) => string;
+    /**
+     * At most this many polls, subscription openings and delivered events a minute for EACH event subscription (upstream,
+     * event, arguments, tenant and principal). The gate's own subscriptions wait for their turn; a passed-through
+     * `events/*` request is refused with -32025. Default: no such limit. `concurrency` applies as well.
+     */
+    eventsPerMinute?: number;
+  };
   circuitBreaker?: { threshold?: number; cooldownMs?: number };
   /** Namespace re-exposed tools/prompts as `server.tool`. Default true. */
   namespace?: boolean;
@@ -295,6 +312,11 @@ export interface GateConfig {
    */
   audit?: (entry: CallAuditEntry) => void;
   clientInfo?: ClientInfo;
+  /**
+   * The SDK's Events runtime, for `mode: "stream"` and `mode: "webhook"` subscriptions on `gate.client`
+   * (`MCPClientConfig.eventsSdk`): `() => import("@modelcontextprotocol/client/ext/events")`, SDK >= 2.6.0. Polling needs nothing.
+   */
+  eventsSdk?: EventsSdkLoader;
   /**
    * What happens when an upstream `tools/call`/`prompts/get` returns `input_required`
    * (MRTR, 2026-07-28). `"answer"` (default): the gate's own host handlers answer it, or it
@@ -441,7 +463,29 @@ export function explainPolicy(
   const allow = compileAllow(policy, options);
   const deny = compileList(policy.deny);
   const approve = compileList(policy.approve);
+  const events = policy.events;
+  const eventDeny = [...(deny ?? []), ...(compileList(events?.deny) ?? [])];
+  const eventAllow = events?.allow ? compileAllow({ allow: events.allow }, options) : allow;
+  const eventApprove = [...(compileList(events?.approve) ?? []), ...(approve ?? [])];
+  const eventDecision = (ev: EventCall, req: AuthzRequest): PolicyDecision => {
+    // The listing is filtered per type (policyEventFilter). Passed-through requests were not judged before there were
+    // `events` rules, so without them only a `deny` that names the event applies.
+    const passed = req.kind === "extension";
+    const name = ev.list ? (passed ? undefined : req.target) : ev.name;
+    if (name === undefined) return ev.list || (!events && !ev.badName) ? { decision: "allow" } : { decision: "deny" };
+    const id = idFor(options, req.server, name);
+    const denied = eventDeny.find((r) => r.re.test(id));
+    if (denied) return { decision: "deny", rule: { list: "deny", glob: denied.glob } };
+    if (ev.list || (passed && !events)) return { decision: "allow" };
+    const allowed = eventAllow?.find((r) => r.re.test(id));
+    if (eventAllow && !allowed) return { decision: "deny", rule: { list: "allow" } };
+    const ask = eventApprove.find((r) => r.re.test(id));
+    if (ask) return { decision: "approve", rule: { list: "approve", glob: ask.glob } };
+    return allowed ? { decision: "allow", rule: { list: "allow", glob: allowed.glob } } : { decision: "allow" };
+  };
   return (req) => {
+    const ev = eventOf(req);
+    if (ev) return eventDecision(ev, req);
     // Catalog views (`list`) are filtered per item by policyListFilter, and the skills calls have no
     // glob-addressable id: a declarative policy leaves both permissive (use a function policy to gate them).
     if (req.kind === "list" || req.kind === "extension") return { decision: "allow" };
@@ -460,6 +504,39 @@ export function explainPolicy(
     const ask = req.kind === "task" ? undefined : approve?.find((r) => r.re.test(id));
     if (ask) return { decision: "approve", rule: { list: "approve", glob: ask.glob } };
     return allowed ? { decision: "allow", rule: { list: "allow", glob: allowed.glob } } : { decision: "allow" };
+  };
+}
+
+/** An events-extension operation, whichever way it reached the chain. */
+export interface EventCall {
+  /** `events/list`, `events/poll`, `events/stream`, `events/subscribe`, `events/unsubscribe` or `notifications/events/event`. */
+  method: string;
+  /** True for `events/list`, which names no event. */
+  list: boolean;
+  /** The event's name; undefined when a passed-through request names none. */
+  name?: string;
+  /** A passed-through request whose `name` is not a string. Refused by {@link explainPolicy} and the gate. */
+  badName?: true;
+  /** The subscription arguments. */
+  arguments?: unknown;
+  /** The callback URL of a passed-through webhook subscription. */
+  deliveryUrl?: unknown;
+}
+
+/** Reads `kind: "event"` and a passed-through `events/*` request (`kind: "extension"`) the same way; undefined for anything else. */
+export function eventOf(op: { kind: string; target: string; method?: string; args?: Record<string, unknown> }): EventCall | undefined {
+  if (op.kind === "event") {
+    const list = op.method === undefined ? op.target === "events" : op.method === "events/list";
+    return { method: op.method ?? (list ? "events/list" : "events/poll"), list, ...(list ? {} : { name: op.target }), arguments: op.args };
+  }
+  if (op.kind !== "extension" || !op.target.startsWith("events/")) return undefined;
+  const a = op.args;
+  return {
+    method: op.target,
+    list: op.target === "events/list",
+    ...(typeof a?.name === "string" ? { name: a.name } : a?.name !== undefined && op.target !== "events/list" ? { badName: true as const } : {}),
+    arguments: a?.arguments,
+    ...(a?.deliveryUrl !== undefined ? { deliveryUrl: a.deliveryUrl } : {}),
   };
 }
 

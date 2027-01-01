@@ -4,7 +4,7 @@ import { makeProxyClient, AppProvider } from "@app-shared";
 import { DevtoolsHub } from "@johnhenry/mcp-query/devtools";
 import { Cockpit } from "./Cockpit.js";
 import { ActivityStore } from "./lib/activity.js";
-import { loadServers, toSpecMap, type ServerEntry } from "./lib/serverConfig.js";
+import { loadServers, toSpecMap, versionsFor, type ServerEntry } from "./lib/serverConfig.js";
 import "./styles.css";
 
 function Root() {
@@ -18,6 +18,7 @@ function Root() {
     activity.attachHub(hub);
     const client = makeProxyClient({
       servers: toSpecMap(roster),
+      versions: Object.fromEntries(roster.map((e) => [e.name, versionsFor(e)])),
       hub,
       onCall: (e) => activity.push(e),
       clientInfo: { name: "ops-cockpit", version: "0.0.1" },

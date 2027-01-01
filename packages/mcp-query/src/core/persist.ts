@@ -3,6 +3,7 @@
 // shim for SSR/tests). For an embeddable web app this is the offline/restore story.
 
 import type { MCPCache } from "./cache.js";
+import { downloadsOf } from "./filesExt.js";
 
 export interface SyncStorage {
   getItem(key: string): string | null;
@@ -15,7 +16,13 @@ export interface PersistOptions {
   debounce?: number;
 }
 
-/** Hydrate `cache` from `storage` and keep it saved. Returns a stop() function. */
+/** A tool result, or a task snapshot with one, that carries download targets: their URLs are secrets with an expiry (files extension). */
+const hasDownloads = (data: unknown): boolean => downloadsOf(data).length > 0 || downloadsOf((data as { result?: unknown } | null | undefined)?.result).length > 0;
+
+/**
+ * Hydrate `cache` from `storage` and keep it saved. Returns a stop() function. Results with download targets (files
+ * extension) are left out: after a restart they are fetched again.
+ */
 export function persistCache(cache: MCPCache, storage: SyncStorage, opts: PersistOptions = {}): () => void {
   const key = opts.key ?? "mcp-query-cache";
   const raw = storage.getItem(key);
@@ -29,7 +36,10 @@ export function persistCache(cache: MCPCache, storage: SyncStorage, opts: Persis
   let timer: ReturnType<typeof setTimeout> | undefined;
   const unsub = cache.subscribeAll(() => {
     if (timer) clearTimeout(timer);
-    timer = setTimeout(() => storage.setItem(key, JSON.stringify(cache.dehydrate())), opts.debounce ?? 250);
+    timer = setTimeout(() => {
+      const snapshot = cache.dehydrate();
+      storage.setItem(key, JSON.stringify({ ...snapshot, entries: snapshot.entries.filter((e) => !hasDownloads(e.data)) }));
+    }, opts.debounce ?? 250);
   });
   return () => {
     if (timer) clearTimeout(timer);

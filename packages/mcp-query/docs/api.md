@@ -206,7 +206,7 @@ what it acts on, `op.method` the MCP method where needed.
 | `queryTool` | `query` | tool name |
 | `getPrompt` | `prompt` (`prompts/get`) | prompt name; `op.args` = its arguments |
 | `listSkills` / `getSkill` / `readSkillFile` / `readSkillDirectory` | `skill` (`skills/list`, `skills/get`, `skills/read`, `resources/directory/read`) | `skills` / skill URI / file ref or URI / directory URI |
-| `listEvents`, and every `events/poll` of a `client.events(...)` subscription; with `mode: "stream"`, opening the stream and every pushed event | `event` (`events/list`, `events/poll`; `events/stream`, `notifications/events/event`) | `events` / the event name; for the others `op.args` = the subscription arguments and the result is a poll result (redact `events[].data`) |
+| `listEvents`, and every `events/poll` of a `client.events(...)` subscription; with `mode: "stream"`, opening the stream and every pushed event | `event` (`events/list`, `events/poll`; `events/stream`, `notifications/events/event`, `notifications/events/terminated`) | `events` / the event name; for the others `op.args` = the subscription arguments and the result is a poll result (redact `events[].data`) |
 | the catalogs behind `listTools` / `listResources` / `listResourceTemplates` / `listPrompts`, and `discover()` | `list` (`tools/list`, `resources/list`, `resources/templates/list`, `prompts/list`) | `tools` / `resources` / `resourceTemplates` / `prompts` |
 
 Not wrapped (they still bypass the chain): `complete`, `ping`, `setLogLevel`, resource
@@ -436,9 +436,9 @@ it drives tasks, on every SDK version from 2.0.0 (the CI floor) up (`eventsProbe
 that the installed SDK carries `events/*` on the 2026 wire, and fails with an `MCPError` naming the
 reason if it does not).
 
-**Two delivery modes.** Polling is the default and needs nothing else. Push (`events/stream`) is
-opt-in and runs on the MCP SDK's own Events runtime; see [Push delivery](#push-delivery-mode-stream).
-`events/subscribe` (webhook) is specified but not driven here; see *Not yet here*.
+**Three delivery modes.** Polling is the default and needs nothing else. Push (`events/stream`) and webhook
+(`events/subscribe`) are opt-in and run on the MCP SDK's own Events runtime; see
+[Push delivery](#push-delivery-mode-stream) and [Webhook delivery](#webhook-delivery-mode-webhook).
 
 ```ts
 client.connection("ops")!.supports("events");      // server advertised io.modelcontextprotocol/events
@@ -513,8 +513,12 @@ sub.close();
   `op.args` are the subscription arguments, and the chain's result is the poll result). `onCall` audits
   each. `authorize()` sees `req.kind === "event"`: a policy that denies kinds it does not know denies
   events. `rateLimit` and `circuitBreaker` count every poll, so size them for the poll cadence.
-  Push adds `events/stream` (once per open) and `notifications/events/event` (once per pushed event), with
-  the same arguments and result shape, so a redactor written for polls works on both.
+  Push adds `events/stream` and webhook `events/subscribe` (once per open), and both
+  `notifications/events/event` (once per delivered event), with the same arguments and result shape, so a
+  redactor written for polls works on all. The error with which the server ends such a subscription is thrown inside a
+  `notifications/events/terminated` operation, and a webhook's health is the `deliveryStatus` of the result of a
+  `notifications/events/delivery_status` operation, so what the snapshot shows of both is what the chain let through. `op.signal` aborts when the subscription is closed: an interceptor that
+  waits should stop then. `useEventTypes` shows the listing as the chain let it through.
 - **Payloads are untrusted.** Event `data` comes from an external system and can carry prompt
   injection. Treat it like a tool result before it reaches a model.
 
@@ -562,8 +566,35 @@ const { events, status, gaps, truncated, rejections, cursor, error, refresh } =
 `useEvents` owns one subscription for the life of the component: it closes on unmount and when the
 server, name, arguments (compared structurally), `mode` or `skip` change; `cursor` is only the initial position.
 
-**Webhook receiver helper.** Webhook delivery is server-to-server, so it does not belong in the browser
-client. `@johnhenry/mcp-query/server` has the receiver-side check for the spec's Standard Webhooks
+### Webhook delivery (`mode: "webhook"`)
+
+Server-to-server only: the MCP server POSTs signed events to a public https URL of your backend. Needs SDK 2.6.0
+or newer and a server that authenticates you (the spec requires a principal).
+
+```ts
+import { createEventWebhookHandler } from "@johnhenry/mcp-query/server";
+
+const client = new MCPClient({
+  servers: { ops: { transport, versions: ["2026-07-28"], eventsWebhook: { url: "https://hooks.example.com/mcp/ops" } } },
+  eventsSdk: () => import("@modelcontextprotocol/client/ext/events"),
+});
+const receive = createEventWebhookHandler(client, "ops"); // (request: Request) => Promise<Response>: mount it at that URL
+const sub = client.events("ops", "incident.created", { severity: "P1" }, { mode: "webhook", cursor: loadSavedCursor() });
+```
+
+Mount the handler before you subscribe: the server sends a verification challenge while it answers `events/subscribe`.
+Subscription, snapshot, callbacks, gaps, errors and reconnects are as for push, and each delivered event runs through the
+interceptor chain. The SDK makes a secret for each subscription, checks signature, age and size, answers the challenge,
+drops a repeated `webhook-id` and refreshes the grant before it ends; `close()` sends `events/unsubscribe`.
+
+- **One URL for each server.** The handler answers only for the connection it was made for.
+- **A `2xx` means "taken into this process's queue", not "stored".** After a crash, resume from the cursor `onCursor` gave you.
+- **Several processes.** The handler knows only subscriptions of its own process, and answers 503 for others. Behind a load
+  balancer, route each URL to the process that subscribed, or run a separate receiver (below).
+- `snapshot.deliveryStatus` is the server's view of the endpoint (`active`, `lastError`, `throttled`), from the last refresh.
+
+**Separate receiver.** For a receiver that runs apart from the subscribing client, `@johnhenry/mcp-query/server` has the
+check for the spec's Standard Webhooks
 profile (HMAC-SHA256 over `webhook-id.webhook-timestamp.rawBody`, `whsec_` secret, 5-minute window, several
 signatures during rotation), plus a `whsec_` secret generator:
 
@@ -582,9 +613,10 @@ It verifies and classifies; routing by `X-MCP-Subscription-Id`, `webhook-id` ded
 type's `inputSchema` marks with `x-mcp-header`, on every SDK. `Mcp-Name` (the event name) is the SDK
 transport's to send: 2.6.0 and newer do, 2.3 to 2.5 leave it out.
 
-**Not yet here:** `events/subscribe` / `events/unsubscribe` (webhook); client-side
-validation of arguments against the event's `inputSchema` (the server answers `InvalidParams`);
-mcp-gate policy for the `event` kind; codegen of typed payloads; app tiles.
+**Typed payloads.** [Codegen](#codegen--typed-hooks) writes a `GeneratedEventMap` from each type's `inputSchema` and
+`payloadSchema`. **Policy:** `@johnhenry/mcp-gate` has rules, approval, redaction and a rate limit for events.
+
+**Not here:** client-side validation of arguments against the event's `inputSchema` (the server answers `InvalidParams`).
 
 Testing: `MockMCPServer({ events: { types: [{ name, delivery?, match?, replay? }], nextPollMs?, heartbeatMs?, listChanged?, listPageSize? } })`
 serves `events/list`, `events/poll` and, for types whose `delivery` lists `"push"`, `events/stream` from a controllable source, `server.events`: `emit(name, data, { eventId? })`,
@@ -620,6 +652,7 @@ rollback();
 ```ts
 import { persistCache } from "@johnhenry/mcp-query";
 
+// Tool results with download targets (files extension) are not saved: their URLs are secrets.
 const stop = persistCache(client.cache, window.localStorage, { key: "myapp", debounce: 250 });
 // or manually: const snap = client.cache.dehydrate(); newCache.hydrate(snap);
 ```
@@ -680,6 +713,18 @@ import type { GeneratedToolMap } from "./mcp.gen";
 const { useTool, useToolResult } = createTypedHooks<GeneratedToolMap>();
 const [createIssue] = useTool("github.create_issue"); // args + result fully typed
 ```
+
+For a server with the events extension it also emits `GeneratedEventMap`, `EventName`, `EventArgs<N>` and `EventData<N>`.
+Events need a 2026-07-28 connection, so run it with `--negotiate auto`; without one they are left out, with a note.
+
+```tsx
+import type { GeneratedEventMap, GeneratedToolMap } from "./mcp.gen";
+
+const { useEvents } = createTypedHooks<GeneratedToolMap, GeneratedEventMap>();
+const { events } = useEvents("ops", "incident.created", { severity: "P1" }); // events[0].data is typed
+```
+
+The type of `data` is the server's promise: events are not checked against `payloadSchema` at run time.
 
 ## Transports & auth
 

@@ -126,6 +126,21 @@ describe("persistence", () => {
     persistCache(c2, storage, { debounce: 1 });
     expect(c2.getSnapshot({ kind: "resource", server: "srv", uri: "mem://p" })?.data).toEqual({ saved: true });
   });
+
+  it("persistCache leaves out results with download targets: their URLs are secrets", async () => {
+    let saved = "";
+    const c = new MCPCache();
+    const stop = persistCache(c, { getItem: () => null, setItem: (_k, v) => void (saved = v) }, { debounce: 1 });
+    const withUrl = { content: [], _meta: { "io.modelcontextprotocol/files": { downloads: [{ mimeType: "a/b", size: 1, url: "https://h.example/?sig=S1", credentials: "omit" }] } } };
+    c.write({ kind: "toolResult", server: "s", tool: "export", argsHash: "1" }, withUrl);
+    c.write({ kind: "task", server: "s", taskId: "t" }, { taskId: "t", status: "completed", result: withUrl });
+    c.write({ kind: "toolResult", server: "s", tool: "plain", argsHash: "1" }, { content: [{ type: "text", text: "kept" }] });
+    await tick(20);
+    stop();
+    expect(saved).toContain("kept");
+    expect(saved).not.toMatch(/S1|"export"|"task"/);
+    expect(c.getSnapshot({ kind: "toolResult", server: "s", tool: "export", argsHash: "1" })?.data).toEqual(withUrl);
+  });
 });
 
 describe("entity-layer tagging", () => {

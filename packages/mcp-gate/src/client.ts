@@ -9,6 +9,7 @@ import { authorize, listFilter, rateLimit, circuitBreaker, extensionAllowed, int
 import { redact } from "./redact.js";
 import { compilePolicy, policyListAnnotator, policyListFilter, type GateConfig, type GateUpstream } from "./config.js";
 import { createApproval } from "./approval.js";
+import { eventApprovals, eventNameGuard, eventRateLimit, exceptEventNotices, policyEventFilter } from "./events.js";
 import { forwardsAnything, urlElicitationPolicy } from "./interaction.js";
 import { filesGuard } from "./files.js";
 import { resolveHttpUpstream } from "./upstream-http.js";
@@ -50,7 +51,7 @@ export async function buildGateClient(config: GateConfig, resolve: (u: GateUpstr
   };
 
   // Order is the onion (outermost first): resolve tenant, deny early, protect, then redact the result.
-  const interceptors: RequestInterceptor[] = [populatePartition];
+  const interceptors: RequestInterceptor[] = [populatePartition, eventNameGuard];
   // `skillsOnly`: an upstream that exists to publish skills (the gate's own). Its skill files are also resources, and the
   // skills extension registers a resource template; a consumer that never asked for skills must not see either, so keep
   // both out of the catalog views. Skills themselves are listed and read through skills/list, not these catalogs.
@@ -66,13 +67,17 @@ export async function buildGateClient(config: GateConfig, resolve: (u: GateUpstr
   // i.e. after allow/deny and before circuit-break/rate-limit/redact: a denied call never
   // reaches a human, and a human wait doesn't hold a rate-limit slot or feed the breaker.
   const approval = config.approval ? createApproval(config.approval) : undefined;
-  if (config.policy) interceptors.push(authorize(compilePolicy(config.policy), { onApprove: approval?.onApprove }));
+  // (An event subscription is asked about once, not at every poll: eventApprovals.)
+  const eventAsk = approval ? eventApprovals(approval.onApprove) : undefined;
+  if (config.policy) interceptors.push(authorize(compilePolicy(config.policy), { onApprove: eventAsk?.onApprove }));
   // Catalog views (listTools/listResources/listPrompts) follow the same declarative policy as the gateway's
   // own tools/list: name-denied items are hidden, approve-gated ones annotated (approval.discovery).
   if (config.policy) {
     const keep = policyListFilter(config.policy, config.approval?.discovery);
     const annotate = policyListAnnotator(config.policy, config.approval?.discovery);
     if (keep || annotate) interceptors.push(listFilter({ keep, annotate }));
+    const eventTypes = policyEventFilter(config.policy, config.approval?.discovery);
+    if (eventTypes) interceptors.push(eventTypes);
   }
   // A forwarded URL-mode elicitation sends a person to an upstream-chosen URL: judge the host
   // here (outside redact, so the URL checked is the URL shown) and fail closed.
@@ -85,10 +90,13 @@ export async function buildGateClient(config: GateConfig, resolve: (u: GateUpstr
     return at !== undefined && URL.canParse(String(at)) ? new URL(at).hostname : undefined;
   };
   interceptors.push(filesGuard(config.experimental?.files, mcpHostOf));
+  // Outside the breaker and the concurrency cap: waiting for a turn holds no slot, and a refusal is not an upstream failure.
+  const events = config.rateLimit?.eventsPerMinute ? eventRateLimit(config.rateLimit.eventsPerMinute) : undefined;
+  if (events) interceptors.push(events.interceptor);
   const cb: CircuitBreaker | undefined = config.circuitBreaker ? circuitBreaker({ ...config.circuitBreaker, keyFn: tenantKey }) : undefined;
-  if (cb) interceptors.push(cb.interceptor);
-  const rl: RateLimit | undefined = config.rateLimit ? rateLimit({ ...config.rateLimit, keyFn: config.rateLimit.keyFn ?? tenantKey }) : undefined;
-  if (rl) interceptors.push(rl.interceptor);
+  if (cb) interceptors.push(exceptEventNotices(cb.interceptor));
+  const rl: RateLimit | undefined = config.rateLimit ? rateLimit({ concurrency: config.rateLimit.concurrency, keyFn: config.rateLimit.keyFn ?? tenantKey }) : undefined;
+  if (rl) interceptors.push(exceptEventNotices(rl.interceptor));
   if (config.redact?.length) interceptors.push(redact(config.redact));
 
   const rawAudit: (entry: CallAuditEntry) => unknown =
@@ -119,6 +127,7 @@ export async function buildGateClient(config: GateConfig, resolve: (u: GateUpstr
     servers: Object.fromEntries(Object.entries(config.upstreams).map(([name, up]) => [name, resolve(up)])),
     interceptors,
     onCall,
+    ...(config.eventsSdk ? { eventsSdk: config.eventsSdk } : {}),
     clientInfo: config.clientInfo ?? { name: "mcp-gate", version: "0.4.0", title: "MCP Gate" },
     // MCP Apps: declare the UI extension to upstreams so they send their `_meta.ui` / `ui://` resources; the gateway
     // hands them on only to consumers that declared it themselves. (Opt out with `extensions: { deny: [UI extension id] }`.)
@@ -138,6 +147,8 @@ export async function buildGateClient(config: GateConfig, resolve: (u: GateUpstr
     dropServer: (name) => {
       rl?.dropServer(name);
       cb?.dropServer(name);
+      events?.dropServer(name);
+      eventAsk?.dropServer(name);
     },
   };
 }

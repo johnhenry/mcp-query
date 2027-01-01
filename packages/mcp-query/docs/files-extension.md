@@ -99,7 +99,7 @@ only `url` targets with `credentials: "omit"` there.
 - **`credentials: "include"`.** Accepted on a `path` target, or on a `url` with the origin of `canonicalUri` (default: `mcpAddress`). The
   `authorization` value is sent with it, and with nothing else. It never appears in an operation, the audit trail or the devtools log.
 - **No automatic repeats.** Neither an upload nor the call that follows it is sent again. If that call ends without an answer, or with
-  `-32602` (a server's answer to a retry it has seen before), the tool may have run: the error says so and has `data.files: "outcome-unknown"`.
+  `-32602` (a server's answer to a retry it has seen before), or with a page that is no MCP answer, the tool may have run: the error says so and has `data.files: "outcome-unknown"`.
   Tell the user or model, and do not call again unasked.
   `form` targets are sent as `multipart/form-data` built by hand: fields in order, then the file, a 128-bit random boundary,
   WHATWG quoting, base name only for `filename`. Without `form`, `Content-Type` is sent exactly as the target lists it.
@@ -109,10 +109,10 @@ only `url` targets with `credentials: "omit"` there.
 - **Caching.** An upload request is never cached, and only `callTool` performs one: `queryTool` and `callToolTask` refuse it, the latter
   whether it is the immediate answer or the result of the finished task (`handle.result()` rejects, `getTask` and `getTaskResult` throw, and the
   cached snapshot leaves the result out). A call that carried files is never cached. A cached tool result that
-  carries download URLs is cached no longer than its earliest `expiresAt` and is kept out of the shared L2 store. Bytes are never cached.
+  carries download URLs is cached no longer than its earliest `expiresAt` and is kept out of the shared L2 store and of `persistCache`. (`cache.dehydrate()` still contains it.) Bytes are never cached.
 - **Audit.** `CallAuditEntry.files` on the upload/download step: `phase`, `fileId`, `name`, `mimeType`, `size`, `digest`, `host`, `method`.
   Never content, never the URL (it carries a secret signature). The devtools message log keeps the origin of a target's URL and the names
-  of its headers and form fields; the rest, `requestState` and inline `data` are redacted.
+  of its headers and form fields; the rest, `requestState` and inline `data` are redacted, also in a task's result and in `notifications/tasks`.
 
 ## SDK versions
 
