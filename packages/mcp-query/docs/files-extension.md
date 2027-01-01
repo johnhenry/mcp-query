@@ -168,4 +168,6 @@ Uploads bypass the gate by design: the client sends bytes straight to a URL the 
 - Uploads are read fully into memory (no streaming); there is no automatic repeat of a failed `PUT`; range requests for downloads are not used.
 - The draft's open questions (finalize handles, resource support, `omit` origin binding, a failure signal, the download shape, mandatory
   digests) are open upstream and may change the wire shapes. The download shape in particular has not been reviewed by the working group.
-- Behaviour against any real server: none was available. Only the mock fixture was exercised.
+- Behaviour against any real server: not run yet, only the mock fixture. For downloads there is one:
+  [github-mcp-server](https://github.com/github/github-mcp-server/blob/main/docs/feature-flags.md) with its `files_extension` flag returns
+  download targets for files of public repositories. No public server with uploads is known.
