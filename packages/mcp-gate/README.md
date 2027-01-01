@@ -62,7 +62,8 @@ Streamable HTTP — the gate builds the transport) or a full mcp-query `Connecti
 (`transport: () => Transport` factory) when you need custom transports or reconnect tuning.
 
 An upstream speaks the 2025 protocol unless you name others: `versions: ["2026-07-28"]` for that one only,
-`versions: ["2026-07-28", "2025-11-25"]` to try it and fall back.
+`versions: ["2026-07-28", "2025-11-25"]` to try it and fall back. Leave `versions` out for an old stdio
+server that does not answer unknown methods at all: the gate waits 60 seconds for it before it falls back.
 
 The config is **validated at load time**: unknown/typo'd keys, malformed upstreams, and
 wrong basic types make `createGate` throw with a message naming the bad key and the valid ones.
