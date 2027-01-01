@@ -1,5 +1,13 @@
 # @johnhenry/mcp-contract
 
+## 0.2.5
+
+### Patch Changes
+
+- 06c8dfa: README: says which logins were tested only against mock servers, and how to try them with an account of your own.
+- Updated dependencies [0ffc142]
+  - @johnhenry/mcp-query@0.12.1
+
 ## 0.2.4
 
 ### Patch Changes
