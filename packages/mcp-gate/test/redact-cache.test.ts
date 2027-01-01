@@ -124,11 +124,12 @@ describe("the gate's client keeps only redacted answers", () => {
     const prompt = { messages: [{ role: "user", content: { type: "text", text: "sk-abc" } }] };
     const transport = () => {
       const [c, s] = InMemoryTransport.createLinkedPair();
-      const server = new Server({ name: "up", version: "1" }, { capabilities: { resources: {}, prompts: {} } });
+      const server = new Server({ name: "up", version: "1" }, { capabilities: { resources: {}, prompts: {}, completions: {} } });
       server.setRequestHandler("resources/list", () => ({ resources: [] }));
       server.setRequestHandler("resources/read", (r) => (r.params.uri.startsWith("skill:") ? skill : held) as never);
       server.setRequestHandler("prompts/list", () => ({ prompts: [{ name: "p" }] }));
       server.setRequestHandler("prompts/get", () => prompt as never);
+      server.setRequestHandler("completion/complete", () => ({ completion: { values: ["sk-abc", "b"] } }));
       void server.connect(s);
       return c;
     };
@@ -138,6 +139,7 @@ describe("the gate's client keeps only redacted answers", () => {
     expect(await read("mem://a")).toMatchObject({ contents: [{ text: X }], _meta: { k: X } });
     expect(await read("skill://s/SKILL.md")).toMatchObject(skill);
     expect(await gate.client.getPrompt("p", {}, "up")).toMatchObject({ messages: [{ content: { text: X } }] });
+    expect(await gate.client.complete({ type: "ref/prompt", name: "p" }, { name: "a", value: "" }, "up")).toEqual([X, "b"]);
     expect(held.contents[0]!.text).toBe("sk-abc");
     expect(prompt.messages[0]!.content.text).toBe("sk-abc");
   });

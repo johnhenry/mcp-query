@@ -1344,10 +1344,12 @@ export class MCPClient {
     opts: { context?: { arguments?: Record<string, string> } } = {},
   ): Promise<string[]> {
     await this.wake(server);
-    const res = (await this.req(server).sdk.complete({ ref, argument, context: opts.context })) as {
+    const res = (await this.req(server).sdk.complete({ ref, argument, context: opts.context }).catch((err) => {
+      throw this.seenError(err);
+    })) as {
       completion?: { values?: string[] };
     };
-    return res.completion?.values ?? [];
+    return this.seen(res.completion?.values ?? [], "extension", "completion/complete");
   }
 
   // ── tasks (io.modelcontextprotocol/tasks extension, SEP-2663) ─────────────
