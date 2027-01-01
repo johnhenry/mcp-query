@@ -138,7 +138,7 @@ Uploads bypass the gate by design: the client sends bytes straight to a URL the 
   The result of a finished task is judged like a direct one, whether the gate polls the task for a consumer that did not declare tasks or the
   consumer polls it itself (`tasks/get`); so are its download URLs, below. In library mode the chain sees `callToolTask` start, not the
   result its handle resolves to; there the client's own refusal applies (`experimental.files` with `upload` or `download`).
-  A gateway does not relay an allowed upload round to a consumer (not implemented); it refuses that too, with a message saying so.
+  As a gateway, the gate passes an allowed request on to its consumer; see "Uploads through a gateway" below.
 - Download URLs in results follow `allowDownloadHosts`: by default non-allowlisted entries are **stripped** from `_meta` (the rest of the
   result is untouched, the audit entry records the stripped hosts); `downloads: "refuse"` fails the whole call instead. Strip was chosen
   because a half-useful result is better than a failed call, and the model never sees these URLs anyway; refuse is there for strict setups.
@@ -149,6 +149,31 @@ Uploads bypass the gate by design: the client sends bytes straight to a URL the 
 - The upload refusal is always on. The download stripping and
   argument limits apply only when `experimental.files` is configured, so an unconfigured gate behaves as before.
 - The gate declares nothing to upstreams by default, even with a policy; `upload` / `download` are separate opt-ins.
+
+## Uploads through a gateway
+
+With `experimental.files: { upload: true, allowUploadHosts: [...] }`, mcp-gate passes an upstream's upload request on to the
+consumer, following the draft's "Gateways" section. The consumer uploads straight to the targets and repeats the call; the bytes never
+pass the gate. In your own code: `createGateway` / `createGatewayHandler` with `uploads: true` on a client with `experimental.files.upload`.
+
+- **Who gets it.** A consumer that speaks 2026-07-28 and declares `upload`. For anyone else the gate tells the upstream that nobody
+  uploads; an upload request that comes anyway is refused. The gate advertises `upload` only if an upstream does.
+- **stdio.** With `upload: true` the `mcp-gate` command speaks 2025 and 2026-07-28. In your own code use `gate.serveStdio()`;
+  `gate.server` on a stdio transport speaks 2025 only.
+- **Targets.** Each is checked like one the gate's own client would use, then judged and audited as its own `files/upload` operation.
+  One bad target refuses the whole request. `path` targets and targets with `credentials: "include"` are refused: only the gate could use
+  them, and it does not carry the bytes.
+- **What the consumer sees.** The members the draft defines for a target, and a token in place of the upstream's `requestState`.
+- **The repeated call.** The token works once, for the same caller (`principal` and tenant), tool and arguments, on the same upstream
+  connection, for `uploadTimeoutMs` (default one hour). Anything else gets `-32602`. Without `inboundAuth` the caller is who it says it is.
+  Policy, approval and limits apply to the repeated call as well, so a tool that needs approval is asked about twice.
+- **Afterwards.** A second upload request in the same call, or a repeated call that got no answer, comes back as a result with
+  `isError: true`. The gate never sends the call again.
+- **`redact`.** If a rule would change a target, the request is refused, since a changed target cannot work.
+- **Limits.** Open rounds are kept in memory: the repeated call must reach the same gate process, and a restart drops them. At most 1000
+  are open at once, 100 per caller.
+- **Not passed on:** the older `upload_required` shape, an upload request in the result of a finished task, and file arguments that are not
+  top-level properties. Code mode cannot upload.
 
 ## Other pieces
 

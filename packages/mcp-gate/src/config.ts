@@ -382,7 +382,8 @@ export interface GateConfig {
    * (the client sends bytes straight to a URL the server names), so the gate denies an upload request
    * unless every upload host matches `allowUploadHosts`; download URLs in results follow `allowDownloadHosts`
    * (stripped, or the call refused); `maxFileSize` / `accept` limit `x-mcp-file` arguments. Upload refusals are
-   * on by default even without this key; everything else applies only when it is set. See `GateFilesPolicy`.
+   * on by default even without this key; everything else applies only when it is set. With `upload: true` an allowed
+   * request goes on to a consumer that speaks 2026-07-28 and declares `upload`. See `GateFilesPolicy`.
    */
   experimental?: { files?: GateFilesPolicy };
 

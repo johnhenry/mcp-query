@@ -60,6 +60,8 @@ export interface Operation {
   context?: CallContext;
   /** MRTR retry params the caller carried (gateway `interactions: "forward"`); undefined otherwise. */
   interaction?: ToolInteraction;
+  /** EXPERIMENTAL files extension: a gateway makes this call for a consumer that performs the uploads itself. An upload request it returns has been checked, target by target. */
+  relaysUploads?: boolean;
   /** Aborts when whoever asked for this operation no longer wants it (a closed events subscription). An interceptor that waits should stop then. */
   signal?: AbortSignal;
   /** Scratch bag for interceptors to thread data down the chain (e.g. a span, start time). */

@@ -175,9 +175,12 @@ export interface AuditFiles {
   digest?: string;
   host?: string;
   method?: string;
-  /** A policy (the gate) acted on these hosts without performing the step: `refused` an upload round, `stripped` download targets. */
+  /**
+   * A policy (the gate) acted on these hosts without performing the step: `refused` an upload round, `stripped` download
+   * targets, `relayed` upload targets to the consumer, or `answered`: the consumer repeated the call, which says it uploaded.
+   */
   hosts?: string[];
-  action?: "refused" | "stripped";
+  action?: "refused" | "stripped" | "relayed" | "answered";
 }
 
 /** Normalise the config key: `true` is the defaults. */
