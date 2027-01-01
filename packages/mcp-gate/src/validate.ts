@@ -7,7 +7,7 @@ import type { GateConfig } from "./config.js";
 import { CODE_MODE_BOUNDS, CODE_MODE_LIMIT_KEYS } from "./code-mode/config.js";
 
 const UPSTREAM_SHAPES =
-  'a transport factory { transport: () => Transport, maxRetries?, retryDelay?, lazy?, idleMs?, versions?, versionNegotiation? }, a stdio spec { command, args?, env? }, or a Streamable HTTP spec { url, headers?, getToken?, auth? }';
+  'a transport factory { transport: () => Transport, maxRetries?, retryDelay?, lazy?, idleMs?, versions?, versionNegotiation? }, a stdio spec { command, args?, env?, versions? }, or a Streamable HTTP spec { url, headers?, getToken?, auth?, versions? }';
 
 function fail(msg: string): never {
   throw new Error(`invalid gate config: ${msg}`);
@@ -41,6 +41,15 @@ const aNumber = (v: unknown) => typeof v === "number";
 const aBoolean = (v: unknown) => typeof v === "boolean";
 const aString = (v: unknown) => typeof v === "string";
 const aFunction = (v: unknown) => typeof v === "function";
+
+/** An upstream's `versions`. A revision is a date; whether the SDK and the upstream know it shows when they connect. */
+function checkVersions(up: Record<string, unknown>, where: string): void {
+  checkType(up, "versions", "an array of protocol revision strings", isStringArray, where);
+  const versions = up.versions as string[] | undefined;
+  if (versions?.length === 0) fail(`"versions" in ${where} is empty: list at least one protocol revision, or leave it out`);
+  const odd = versions?.find((v) => !/^\d{4}-\d{2}-\d{2}$/.test(v));
+  if (odd !== undefined) fail(`"versions" in ${where} has ${JSON.stringify(odd)}, which is not a protocol revision (they look like "2026-07-28")`);
+}
 
 const aSecretRef = (v: unknown): boolean => {
   if (!isRecord(v)) return false;
@@ -101,7 +110,7 @@ export function validateGateUpstream(name: string, up: unknown): void {
     // Factory-style ConnectionConfig.
     if (typeof up.transport !== "function") fail(`"transport" in ${where} must be a () => Transport function (got ${typeOf(up.transport)})`);
     checkKeys(up, ["transport", "maxRetries", "retryDelay", "lazy", "idleMs", "versions", "versionNegotiation"], where);
-    checkType(up, "versions", "an array of protocol revision strings", isStringArray, where);
+    checkVersions(up, where);
     checkType(up, "versionNegotiation", "an object", isRecord, where);
     checkType(up, "maxRetries", "a number", aNumber, where);
     checkType(up, "retryDelay", "a function", aFunction, where);
@@ -110,12 +119,14 @@ export function validateGateUpstream(name: string, up: unknown): void {
   } else if (has("command") && has("url")) {
     fail(`${where} has both "command" and "url" — pick one of ${UPSTREAM_SHAPES}`);
   } else if (has("command")) {
-    checkKeys(up, ["command", "args", "env"], `${where} (stdio)`);
+    checkKeys(up, ["command", "args", "env", "versions"], `${where} (stdio)`);
+    checkVersions(up, where);
     checkType(up, "command", "a string", aString, where);
     checkType(up, "args", "an array of strings", isStringArray, where);
     checkType(up, "env", "a Record<string, string>", isStringRecord, where);
   } else if (has("url")) {
-    checkKeys(up, ["url", "headers", "getToken", "auth"], `${where} (http)`);
+    checkKeys(up, ["url", "headers", "getToken", "auth", "versions"], `${where} (http)`);
+    checkVersions(up, where);
     checkType(up, "url", "a string", aString, where);
     checkType(up, "headers", "a Record<string, string>", isStringRecord, where);
     checkType(up, "getToken", "a function", aFunction, where);

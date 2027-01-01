@@ -71,8 +71,9 @@ export class ReapingStdioTransport extends StdioClientTransport {
 export function resolveUpstream(upstream: GateUpstream): ConnectionConfig {
   if ("transport" in upstream) return upstream;
   if ("command" in upstream) {
-    const { command, args = [], env } = upstream;
+    const { command, args = [], env, versions } = upstream;
     return {
+      ...(versions ? { versions } : {}),
       transport: () =>
         new ReapingStdioTransport({ command, args, ...(env ? { env: { ...getDefaultEnvironment(), ...env } } : {}) }),
     };

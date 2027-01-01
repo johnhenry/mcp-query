@@ -179,7 +179,9 @@ export class ServerConnection {
   private cardPreflightDone = false;
   private retries = 0;
   private closing = false;
-  private reconnectPending = false;
+  private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Counts `close()` calls: a (re)connect that was under way during one must not bring the connection back. */
+  private closes = 0;
   private relistGen: Partial<Record<"tools" | "resources" | "prompts", number>> = {};
   private idle = false; // slept by idle eviction (re-wakes on next use)
   private idleTimer?: ReturnType<typeof setTimeout>;
@@ -400,19 +402,39 @@ export class ServerConnection {
 
   // ── lifecycle ────────────────────────────────────────────────────────────
   async connect(): Promise<void> {
+    this.closing = false;
+    const closes = this.closes;
     this.setState("connecting");
     try {
       await this.establish();
+      this.throwIfClosed(closes);
       this.setState("initializing");
       await this.refreshAll();
       await this.startListen();
+      this.throwIfClosed(closes);
       this.retries = 0;
       this.setState(this.isDegraded() ? "degraded" : "ready");
     } catch (err) {
+      if (closes !== this.closes) {
+        await this.discard();
+        throw err;
+      }
       this.setState("failed");
       this.scheduleReconnect();
       throw err;
     }
+  }
+
+  private throwIfClosed(closes: number): void {
+    if (closes !== this.closes) throw new Error(`connection "${this.name}" was closed`);
+  }
+
+  /** After a `close()` during a (re)connect: shut down what that (re)connect opened in the meantime. */
+  private async discard(): Promise<void> {
+    if (!this.closing) return; // connected anew since
+    await this.listen.stop();
+    await this.client.close().catch(() => {});
+    await this.rawTransport?.close().catch(() => {}); // the client has forgotten a transport it was closed on before start() ended
   }
 
   /**
@@ -517,18 +539,22 @@ export class ServerConnection {
 
   /** Re-initialize on reconnect — capabilities MAY have changed, so reconcile. */
   private async reconnect(): Promise<void> {
+    const closes = this.closes;
     this.setState("reconnecting");
     this.cache.markStaleByServer(this.name); // volatile reads no longer trusted
     const before = this.capabilities;
     try {
       this.client.onclose = undefined; // stop the dying client from scheduling another reconnect
       await this.listen.stop();
+      this.throwIfClosed(closes);
       this.client = this.makeClient();
       await this.establish(); // resumes the session where possible, else re-negotiates
+      this.throwIfClosed(closes);
       this.reconcileCapabilities(before, this.capabilities);
       await this.refreshAll(); // re-list: surface may have changed
       await this.resubscribeObserved(); // legacy: re-establish resources/subscribe
       await this.startListen(); // modern: reopen the listen stream
+      this.throwIfClosed(closes);
       this.cache.invalidateTags([
         capsTag(this.name, "tools"),
         capsTag(this.name, "resources"),
@@ -537,6 +563,7 @@ export class ServerConnection {
       this.retries = 0;
       this.setState(this.isDegraded() ? "degraded" : "ready");
     } catch (err) {
+      if (closes !== this.closes) return this.discard(); // closed meanwhile: nothing failed, and nothing to retry
       // Surface the failure — a silent retry loop is undebuggable from the outside.
       console.warn(`[mcp-query] reconnect "${this.name}" failed (attempt ${this.retries}):`, err);
       this.scheduleReconnect();
@@ -545,6 +572,9 @@ export class ServerConnection {
 
   async close(): Promise<void> {
     this.closing = true;
+    this.closes++;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = undefined;
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);
       this.idleTimer = undefined;
@@ -718,21 +748,20 @@ export class ServerConnection {
   }
 
   private scheduleReconnect(): void {
-    if (this.reconnectPending) return; // collapse duplicate close signals into one attempt
+    if (this.reconnectTimer) return; // collapse duplicate close signals into one attempt
     const max = this.cfg.maxRetries ?? 6;
     if (this.retries >= max) {
       this.setState("failed");
       return;
     }
-    this.reconnectPending = true;
     // A dropped live connection is not "ready" while we wait out the backoff — flip the
     // state immediately so health UIs don't report a dead server as healthy for up to 30s.
     // (Initial-connect failures keep their "failed" state until the retry actually runs.)
     if (this.state === "ready" || this.state === "degraded") this.setState("reconnecting");
     const attempt = this.retries++;
     const delay = this.cfg.retryDelay?.(attempt) ?? Math.min(30_000, 500 * 2 ** attempt);
-    setTimeout(() => {
-      this.reconnectPending = false;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined;
       void this.reconnect();
     }, delay);
   }

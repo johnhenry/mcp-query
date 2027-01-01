@@ -150,6 +150,8 @@ export interface StdioUpstreamSpec {
   args?: string[];
   /** Extra environment for the spawned server (merged over the SDK's safe defaults). */
   env?: Record<string, string>;
+  /** Protocol revisions to speak, as in `ConnectionConfig.versions`. Absent: the 2025 protocol. */
+  versions?: readonly string[];
 }
 
 /** A secret held elsewhere: an environment variable NAME or a callback. Never the value itself. */
@@ -225,6 +227,8 @@ export interface HttpUpstreamSpec {
    * `(upstream, partition)` via `Gate.addUpstream` instead, each with its own `getToken`.
    */
   getToken?: () => string | undefined | Promise<string | undefined>;
+  /** Protocol revisions to speak, as in `ConnectionConfig.versions`. Absent: the 2025 protocol. */
+  versions?: readonly string[];
 }
 
 /**
@@ -383,6 +387,8 @@ export interface GateConfig {
    * unless every upload host matches `allowUploadHosts`; download URLs in results follow `allowDownloadHosts`
    * (stripped, or the call refused); `maxFileSize` / `accept` limit `x-mcp-file` arguments. Upload refusals are
    * on by default even without this key; everything else applies only when it is set. See `GateFilesPolicy`.
+   * The extension needs protocol 2026-07-28: an upstream that speaks an older one sends no targets, and the gate warns
+   * about it when it connects (set `versions` on the upstream).
    */
   experimental?: { files?: GateFilesPolicy };
 
