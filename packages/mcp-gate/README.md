@@ -204,7 +204,8 @@ skill URI or a file), `task` (`tasks/get|update|cancel`; `target` = the tool tha
 - **Redaction.** `redact` rules scrub `prompts/get` results, and the content of a task (see [Tasks](#tasks)).
   They never touch a **skill** (see [Skills](#skills): a digest covers the bytes) and not catalog views
   (a pattern must not rewrite a tool name the router resolves). In library mode they apply before `gate.client` caches an
-  answer or an error, so `gate.client.cache`, the React hooks and task handles hold redacted text only.
+  answer or an error, so `gate.client.cache`, the React hooks and task handles hold redacted text only. The functions you pass
+  as `providesTags` and `invalidates` get the redacted result. Progress messages (`onProgress`) are not redacted.
 - **Rate-limit / circuit-breaker.** Apply to every kind that reaches the upstream; skip `list`
   (a local view).
 
