@@ -1,5 +1,31 @@
 # @johnhenry/mcp-gate
 
+## 0.13.0
+
+### Minor Changes
+
+- 8047da0: Events extension: `policy.events` (`allow` / `deny` / `approve` globs on `server.<event name>`) for subscriptions of the gate's client and for passed-through `events/*` requests; approval is asked once for a subscription, not at each poll; denied types are hidden from `events/list`; `rateLimit.eventsPerMinute` limits each subscription; `eventsSdk` enables push and webhook subscriptions on `gate.client`.
+
+  Changed: `redact` no longer rewrites what routes an event (`eventId`, `name`, `timestamp`, cursors, names and schemas in a listing), which broke resuming and dedupe. A `policy.deny` glob that names an event (`ops.incident.*`) now also denies passed-through requests for it. With a general `allow` list, the gate's own listing (`gate.client.listEvents`) returns the allowed types instead of being denied, so a subscription of `gate.client` to a type outside the list now ends with -32023 (no such event) instead of -32003. A passed-through `events/*` request whose `name` is not a string is refused, and events that carry another name than the one asked for are left out.
+
+- 9af9928: Experimental files extension: `{ url }` upstreams tell the gate's client their address and credential, so file targets given as a `path` or with `credentials: "include"` work on `gate.client`. A `path` target is judged by the upstream's own host. A target without a readable host is no longer let through by a `"*"` in `allowDownloadHosts`.
+- 32cca06: `redact` covers every field of a task snapshot and of an `input_required` round except what routes it: a `taskId` and, in a round, a `requestState` that are strings, known `status` and `resultType` values, and timestamps.
+
+  `redact` applies before `gate.client` caches an answer or an error. The cache, the React hooks and `callToolTask` handles hold redacted text, and so do polled and pushed task snapshots. Each rule is applied once, and policies, approvals, limits and audit see no additional operations.
+
+  In library mode, `providesTags` and `invalidates` functions now get the redacted result. If yours build tags from text that a rule matches, those tags change. The input requests of a task reach their handler redacted, too.
+
+### Patch Changes
+
+- 99a899f: README and skill: the `npx` examples and the MCP host configurations name the package, such as `npx @johnhenry/mcp-contract`. The short name works only where the package is installed.
+- Updated dependencies [54f07c8]
+- Updated dependencies [a415c90]
+- Updated dependencies [5de5e75]
+- Updated dependencies [8047da0]
+- Updated dependencies [53239bc]
+- Updated dependencies [9af9928]
+  - @johnhenry/mcp-query@0.12.0
+
 ## 0.12.1
 
 ### Patch Changes

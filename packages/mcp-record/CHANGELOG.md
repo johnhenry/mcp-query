@@ -1,5 +1,20 @@
 # @johnhenry/mcp-record
 
+## 0.2.4
+
+### Patch Changes
+
+- 99a899f: README and skill: the `npx` examples and the MCP host configurations name the package, such as `npx @johnhenry/mcp-contract`. The short name works only where the package is installed.
+- Updated dependencies [54f07c8]
+- Updated dependencies [a415c90]
+- Updated dependencies [5de5e75]
+- Updated dependencies [8047da0]
+- Updated dependencies [53239bc]
+- Updated dependencies [9af9928]
+- Updated dependencies [99a899f]
+  - @johnhenry/mcp-query@0.12.0
+  - @johnhenry/mcp-contract@0.2.4
+
 ## 0.2.3
 
 ### Patch Changes
