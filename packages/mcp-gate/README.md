@@ -106,7 +106,7 @@ export default config;
 | `policy` | `GatePolicyRules \| (req) => "allow"\|"deny"\|"approve"` | none (allow all) | Declarative rules (`allow`/`deny`/`approve`/`denyDestructive`) or a custom function. |
 | `approval` | `{ broker?, handler?, timeoutMs?, onTimeout?, discovery? }` | none | Decides `"approve"` verdicts — see [Human-in-the-loop approval](#human-in-the-loop-approval). Required with `policy.approve`. |
 | `redact` | `RedactRule[]` | none | `{ pattern: RegExp\|string, replacement?: string }`. |
-| `rateLimit` | `{ concurrency?: number; keyFn?: (op) => string }` | none | Concurrency cap per `(upstream, tenant)` pair — see `partitionFrom`. `keyFn` replaces the bucket key and can read `op.context.routing` ([Routing headers](#routing-headers-and-cache-hints)). |
+| `rateLimit` | `{ concurrency?: number; keyFn?: (op) => string; eventsPerMinute?: number }` | none | `eventsPerMinute` limits each event subscription, see [Events](#events). Concurrency cap per `(upstream, tenant)` pair — see `partitionFrom`. `keyFn` replaces the bucket key and can read `op.context.routing` ([Routing headers](#routing-headers-and-cache-hints)). |
 | `circuitBreaker` | `{ threshold?, cooldownMs? }` | none | Open/half-open breaker per `(upstream, tenant)` pair. |
 | `partitionFrom` | `(meta) => string \| undefined` | `meta?.partition` | Derives the tenant key `rateLimit`/`circuitBreaker` isolate by. See [Multi-tenancy](#multi-tenancy). |
 | `namespace` | `boolean` | `true` | Prefix re-exposed names with `server.`. |
@@ -119,6 +119,8 @@ export default config;
 | `extensions` | `{ allow?, deny?, passthrough?, tasksSecret?, taskResolveMs? }` | tasks, skills, MCP Apps allowed; no pass-through | Which MCP extensions the gate offers and forwards — see [Extensions](#extensions). |
 | `card` | `{ url, name, version, description?, title?, websiteUrl?, supportedProtocolVersions?, listUpstreams? }` | none | Server Card for the gate's own endpoint — see [Server Card](#server-card-sep-2127). |
 | `policy.skills` | `{ allow?, deny?, approve? }` | none (skills allowed) | Whole-skill globs on `server.<skill-path>` — see [Skills](#skills). |
+| `policy.events` | `{ allow?, deny?, approve? }` | none | Event-type globs on `server.<event name>` — see [Events](#events). |
+| `eventsSdk` | `() => Promise<module>` | none | The SDK's Events runtime, for push and webhook subscriptions on `gate.client` — see [Events](#events). |
 | `builtinSkills` | `boolean` | `false` | Serve the gate's own skills (how to use and configure a gate) as an upstream named `mcp-gate` — see [The gate's own skills](#the-gates-own-skills). |
 | `codeMode` | `boolean \| "both" \| "only" \| { mode?, limits? }` | `false` | Opt-in [code mode](#code-mode): two tools, `gate_search_api` and `gate_execute`, run model-written programs in a sandbox whose every tool call goes through the same policy, approval, redaction and audit as a direct call. Needs the optional peer `quickjs-emscripten`. |
 
@@ -185,7 +187,7 @@ Policy, redaction, rate-limit, circuit-breaker and `audit` run on every operatio
 client, and the audit entry's `kind` says which: `read` (resources/read), `call`/`query` (tools),
 `prompt` (prompts/get, `target` = prompt name), `skill` (skills list/get/read; `target` = `skills`, a
 skill URI or a file), `task` (`tasks/get|update|cancel`; `target` = the tool that started the task),
-`extension` (an allowlisted pass-through method; `target` = the method) and `list` (the catalog behind `listTools()`/`listResources()`/`listPrompts()`;
+`event` (a subscription of `gate.client`; `target` = the event name, or `events` for the listing), `extension` (an allowlisted pass-through method; `target` = the method) and `list` (the catalog behind `listTools()`/`listResources()`/`listPrompts()`;
 `target` = `tools`, `resources`, `resourceTemplates` or `prompts`).
 
 - **Declarative policy.** Globs apply to tool calls, resource reads and `prompts/get` (by prompt name,
@@ -516,6 +518,45 @@ connection to upstreams declares it (so upstreams send tool `_meta.ui` and `ui:/
 only to a consumer that declared it too, whose declaration (`mimeTypes`, ...) is what a 2026-07-28 upstream sees on the calls and reads
 made for it. A consumer that did not declare it sees no `_meta.ui` and no `ui://` resources. `extensions.deny` it to turn all of this off,
 including the gate's own declaration.
+
+### Events
+
+`io.modelcontextprotocol/events`. Two ways in: subscriptions of the gate's own client in library mode
+(`gate.client.events(...)`, operations of `kind: "event"`), and a consumer's `events/*` requests, which are refused unless you
+list them under [`extensions.passthrough`](#unknown-extensions-opt-in-pass-through) (`kind: "extension"`; `events/list`,
+`events/poll`, and for webhooks `events/subscribe` and `events/unsubscribe`; a push stream cannot be passed through). Both get the same treatment:
+
+```ts
+policy: {
+  events: {
+    deny: ["hr.*"],                 // never, and hidden from events/list
+    allow: ["ops.*", "ci.build.*"], // if set, nothing else
+    approve: ["ops.incident.*"],    // a person decides, once for a subscription
+  },
+},
+approval: { handler: askOnSlack },
+redact: [{ pattern: "sk-\\w+" }],
+rateLimit: { eventsPerMinute: 20 },
+```
+
+- **Policy.** Globs match `server.<event name>`. They add to the general rules: `deny` or `events.deny` denies; then `events.allow`
+  must match, or `allow` where there is no `events.allow`; then `events.approve` or `approve` asks. Without `policy.events` the general
+  rules judge the gate's own subscriptions, and only `deny` applies to passed-through requests. With it, a passed-through `events/*`
+  request that names no event is denied. A function policy sees the event in `req.target`, or for `kind: "extension"` in
+  `req.args.name` (with `arguments` and a webhook's `deliveryUrl`, never its secret).
+- **Approval** is asked when a subscription starts and remembered for the same upstream, event, arguments, tenant and principal
+  until it was idle for an hour (a webhook: 25 hours), not asked at each poll or event. This holds for a function policy's `"approve"` too.
+  Without a tenant and principal ([Multi-tenancy](#multi-tenancy)) all consumers share one approval.
+- **Redaction** covers `data` and every other text an upstream wrote, but not what routes an event: `eventId`, `name`, `timestamp`,
+  cursors, and the names and schemas of a listing.
+- **`rateLimit.eventsPerMinute`**: at most that many polls, subscription openings and delivered events in any 60 seconds for one
+  subscription (a poll counts once, whatever it brings). The gate's own subscription waits for its turn, and loses nothing.
+  A passed-through request is refused at once with -32025 (`data: { limit, max, retryAfterMs }`), which clients retry from their cursor.
+  The concurrency cap and the circuit breaker apply as to any call.
+- **Webhooks of a consumer** are delivered by the upstream directly to the callback URL: the gate decides on the subscription, but
+  never sees those events, so it cannot redact or count them. Pass `events/subscribe` through only if that is acceptable.
+- **Push and webhook for the gate's own client** need `eventsSdk: () => import("@modelcontextprotocol/client/ext/events")` (SDK 2.6.0 or
+  newer) and for webhook a `ConnectionConfig` upstream with `eventsWebhook`; see mcp-query's `docs/api.md`.
 
 ### Unknown extensions (opt-in pass-through)
 

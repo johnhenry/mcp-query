@@ -18,6 +18,7 @@ export type { ApprovalConfig, ApprovalRequest, GateConfig, GatePolicy, GatePolic
 export type { RedactRule, RedactOptions } from "./redact.js";
 export { redact, redactValue, redactTracked } from "./redact.js";
 export { compilePolicy, explainPolicy, policyListAnnotator, policyListFilter, policySkillFilter } from "./config.js";
+export { policyEventFilter, EventRateLimitError } from "./events.js";
 export { resolveUpstream } from "./upstream.js";
 export { resolveHttpUpstream } from "./upstream-http.js";
 export { createGateClient, type GateClient } from "./client.js";

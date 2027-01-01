@@ -10,6 +10,7 @@ import { useTools, useResourceList, useServerState } from "@johnhenry/mcp-query/
 import { isReadOnly, isDestructive, type Tool } from "@johnhenry/mcp-query";
 import { JsonView } from "@app-shared";
 import { WatchWidget } from "./WatchWidget.js";
+import { EventsTile } from "./EventsTile.js";
 import type { MCPClient } from "@johnhenry/mcp-query";
 
 export function DrillDown({ client, server }: { client: MCPClient; server: string }) {
@@ -53,6 +54,8 @@ export function DrillDown({ client, server }: { client: MCPClient; server: strin
           ))}
         </ul>
       )}
+
+      {state === "ready" && client.connection(server)?.supports("events") && <EventsTile server={server} />}
     </section>
   );
 }

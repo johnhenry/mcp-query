@@ -322,6 +322,20 @@ body {
   color: var(--muted);
 }
 
+/* ── events ── */
+.events {
+  margin-top: 0.9rem;
+}
+.events__feed {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  font-size: 0.78rem;
+}
+
 /* ── activity ── */
 .activity__head {
   display: flex;

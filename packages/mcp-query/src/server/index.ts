@@ -21,5 +21,5 @@ export { x402Interceptor, X402ChallengeError } from "./x402Interceptor.js";
 export type { X402InterceptorOptions, X402GateVerdict } from "./x402Interceptor.js";
 export { parseX402Challenge } from "./x402.js";
 export type { X402Challenge, X402PaymentRequirement } from "./x402.js";
-export { verifyEventWebhook, generateWebhookSecret, WebhookVerificationError } from "./eventsWebhook.js";
+export { createEventWebhookHandler, verifyEventWebhook, generateWebhookSecret, WebhookVerificationError } from "./eventsWebhook.js";
 export type { VerifyEventWebhookOptions, VerifiedWebhook, WebhookFailure } from "./eventsWebhook.js";

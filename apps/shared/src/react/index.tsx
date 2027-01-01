@@ -41,6 +41,8 @@ type OnCall = ConstructorParameters<typeof MCPClient>[0]["onCall"];
 export interface MakeProxyClientOptions {
   /** name -> TargetSpec. Each server is dialed through the proxy via WebSocketProxyTransport. */
   servers: Record<string, TargetSpec>;
+  /** name -> protocol versions to offer (`ConnectionConfig.versions`). Absent: the 2025-era handshake only. */
+  versions?: Record<string, readonly string[] | undefined>;
   /** Human-in-the-loop broker (sampling/elicitation approvals). */
   broker?: InteractionBroker;
   /** Devtools sink for the message log. */
@@ -59,9 +61,9 @@ export interface MakeProxyClientOptions {
  */
 export function makeProxyClient(opts: MakeProxyClientOptions): MCPClient {
   const { url, token } = readProxyParams();
-  const servers: Record<string, { transport: () => WebSocketProxyTransport }> = {};
+  const servers: Record<string, { transport: () => WebSocketProxyTransport; versions?: readonly string[] }> = {};
   for (const [name, spec] of Object.entries(opts.servers)) {
-    servers[name] = { transport: () => new WebSocketProxyTransport(url, token, spec) };
+    servers[name] = { transport: () => new WebSocketProxyTransport(url, token, spec), versions: opts.versions?.[name] };
   }
   return new MCPClient({
     servers,

@@ -70,7 +70,10 @@ export function rateLimit(opts: RateLimitOptions = {}): RateLimit {
       for (const [k, s] of keyServer) {
         if (s === server) {
           active.delete(k);
+          // Waiters go on, and fail on the server that is gone; left here they would never settle.
+          const waiting = queues.get(k);
           queues.delete(k);
+          for (const go of waiting ?? []) go();
           keyServer.delete(k);
         }
       }

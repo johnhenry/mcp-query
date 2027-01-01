@@ -104,6 +104,39 @@ describe("useEventTypes", () => {
     await plain.close();
     await teardown(client, server);
   });
+
+  it("shows the listing as the interceptor chain let it through, and a denial as an error", async () => {
+    let deny = false;
+    const { server, client } = setup();
+    await client.close();
+    server.events!.spec.types = [...TYPES, { name: "secret.leaked" }] as never;
+    const gated = new MCPClient({
+      servers: { s: { transport: server.transport, versions: ["2026-07-28"] } },
+      interceptors: [
+        async (op, next) => {
+          if (op.method !== "events/list") return next(op);
+          if (deny) throw Object.assign(new Error("denied by policy"), { code: -32003 });
+          return ((await next(op)) as Array<{ name: string }>).filter((t) => !t.name.startsWith("secret."));
+        },
+      ],
+    });
+    await gated.connect();
+    await gated.listEvents("s", { context: { partition: "other" } }); // another tenant's listing says nothing about this view
+    const ui = (
+      <MCPProvider client={gated}>
+        <Types server="s" />
+      </MCPProvider>
+    );
+    render(ui);
+    await waitFor(() => expect(screen.getByText("s/incident.created")).toBeTruthy());
+    expect(screen.queryByText("s/secret.leaked")).toBeNull();
+    deny = true;
+    await expect(gated.listEvents("s", { force: true })).rejects.toThrow();
+    await waitFor(() => expect(screen.getByTestId("error").textContent).toContain("denied by policy"));
+    expect(screen.queryByText("s/incident.created")).toBeNull();
+    expect(screen.getByTestId("loading").textContent).toBe("false");
+    await teardown(gated, server);
+  });
 });
 
 describe("useEvents", () => {

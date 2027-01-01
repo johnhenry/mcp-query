@@ -20,6 +20,7 @@ export type { GateConfig, GatePolicy, GatePolicyRules, AnswerPolicy, AnswerPolic
 export type { RedactRule, RedactOptions } from "./redact.js";
 export { redact, redactValue, redactTracked } from "./redact.js";
 export { compilePolicy, explainPolicy, policyListAnnotator, policyListFilter, policySkillFilter } from "./config.js";
+export { policyEventFilter, EventRateLimitError } from "./events.js";
 export { validateGateConfig } from "./validate.js";
 export { createGateClient } from "./client.js";
 export type { GateClient } from "./client.js";

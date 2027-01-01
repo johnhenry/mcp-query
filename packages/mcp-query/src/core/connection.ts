@@ -24,7 +24,7 @@ import { capsTag, serverTag } from "./tags.js";
 import { SKILLS_EXT } from "./skillsExt.js";
 import { TASKS_EXT, TaskNotificationParamsSchema } from "./tasksExt.js";
 import { EVENTS_EXT, EVENTS_LIST_CHANGED, EventsListChangedParamsSchema } from "./eventsExt.js";
-import type { EventsSdk, EventsSdkLoader, SdkEventsExtension } from "./eventsSdk.js";
+import type { EventsSdk, EventsSdkLoader, EventsWebhookConfig, SdkEventsExtension } from "./eventsSdk.js";
 import type {
   ClientInfo,
   HostHandlers,
@@ -107,6 +107,12 @@ export interface ConnectionConfig {
   lazy?: boolean;
   /** With `lazy`, disconnect after this many ms idle; reconnect on next use. */
   idleMs?: number;
+  /**
+   * Webhook delivery of events (`client.events(..., { mode: "webhook" })`): where this server POSTs them. For a backend
+   * with a public https address; needs `MCPClientConfig.eventsSdk`. Mount `createEventWebhookHandler(client, server)`
+   * (`@johnhenry/mcp-query/server`) there.
+   */
+  eventsWebhook?: EventsWebhookConfig;
 }
 
 export interface ConnectionDeps {
@@ -203,7 +209,7 @@ export class ServerConnection {
     const resolved = resolveNegotiation(this.negotiationConfig(), this.deps);
     // One extension instance per SDK client (the SDK binds it in the constructor). The SDK declares the
     // capability itself and refuses one that is also declared by hand, hence `declaredExtensions`.
-    this.eventsExtension = this.eventsSdk ? new this.eventsSdk.EventsClientExtension() : undefined;
+    this.eventsExtension = this.eventsSdk ? new this.eventsSdk.EventsClientExtension(this.cfg.eventsWebhook ? { webhook: this.cfg.eventsWebhook } : undefined) : undefined;
     const client = new Client(this.deps.clientInfo ?? { name: "mcp-query", version: "0.1.0" }, {
       capabilities: clientCapabilities(this.deps.handlers, this.declaredExtensions()),
       ...((this.eventsExtension ? { extensions: [this.eventsExtension] } : {}) as object),
@@ -220,6 +226,11 @@ export class ServerConnection {
       if (this.state === "ready" || this.state === "degraded") this.scheduleReconnect();
     };
     return client;
+  }
+
+  /** The webhook callback configured for this connection. */
+  get eventsWebhook(): EventsWebhookConfig | undefined {
+    return this.cfg.eventsWebhook;
   }
 
   /** `deps.extensions`, minus the events entry when the SDK extension declares it. */

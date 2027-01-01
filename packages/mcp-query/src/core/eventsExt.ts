@@ -12,8 +12,7 @@
 // break a client. The repository also publishes a `schema/beta/schema.ts` generated from the same text; the .mdx is normative.
 //
 // Implemented: `events/list`, `events/poll`, `notifications/events/list_changed`.
-// `events/stream` (push) runs on the SDK's own runtime instead (eventsSdk.ts, SDK >= 2.6.0).
-// Not implemented (wire shape is in the spec, the runtime is not here): `events/subscribe` / `events/unsubscribe` (webhook). See docs/api.md.
+// `events/stream` (push) and `events/subscribe` (webhook) run on the SDK's own runtime instead (eventsSdk.ts, SDK >= 2.6.0). See docs/api.md.
 
 import * as z from "zod";
 

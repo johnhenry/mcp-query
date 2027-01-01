@@ -10,6 +10,7 @@ export interface JSONSchema {
   required?: string[];
   items?: JSONSchema;
   enum?: unknown[];
+  const?: unknown;
   anyOf?: JSONSchema[];
   oneOf?: JSONSchema[];
   additionalProperties?: boolean | JSONSchema;
@@ -29,6 +30,16 @@ export interface PromptLike {
   arguments?: Array<{ name: string; required?: boolean; description?: string }>;
 }
 
+/** An entry of `events/list` (events extension). */
+export interface EventLike {
+  name: string;
+  description?: string;
+  /** The subscription arguments. */
+  inputSchema?: JSONSchema;
+  /** `data` of a delivered event. */
+  payloadSchema?: JSONSchema;
+}
+
 export interface TemplateLike {
   name: string;
   uriTemplate: string;
@@ -37,12 +48,16 @@ export interface TemplateLike {
 /** Convert a single JSON Schema node to a TS type expression. */
 export function jsonSchemaToTS(schema: JSONSchema | undefined, indent = 0): string {
   if (!schema) return "unknown";
+  if (schema.const !== undefined) return JSON.stringify(schema.const);
   if (schema.enum) return schema.enum.map((v) => JSON.stringify(v)).join(" | ") || "never";
   if (schema.anyOf) return schema.anyOf.map((s) => jsonSchemaToTS(s, indent)).join(" | ");
   if (schema.oneOf) return schema.oneOf.map((s) => jsonSchemaToTS(s, indent)).join(" | ");
 
-  const type = Array.isArray(schema.type) ? schema.type[0] : schema.type;
-  switch (type) {
+  if (Array.isArray(schema.type)) {
+    const union = schema.type.map((type) => jsonSchemaToTS({ ...schema, type }, indent));
+    return [...new Set(union)].join(" | ") || "unknown";
+  }
+  switch (schema.type) {
     case "string":
       return "string";
     case "number":
@@ -149,6 +164,29 @@ export function generatePromptTypes(prompts: PromptLike[]): string {
   return `export interface GeneratedPromptMap {\n${entries}\n}\n\nexport type PromptName = ${sorted
     .map((p) => JSON.stringify(p.name))
     .join(" | ")};\n`;
+}
+
+/**
+ * Emit a GeneratedEventMap: each event type → its subscription `args` (from `inputSchema`) and the `data` of a delivered
+ * event (from `payloadSchema`; `Record<string, unknown>` without one). The types say what the server promises: events
+ * are not checked against `payloadSchema` at run time.
+ */
+export function generateEventTypes(events: EventLike[]): string {
+  if (!events.length) return "";
+  const sorted = [...events].sort((a, b) => a.name.localeCompare(b.name));
+  const loose: JSONSchema = { type: "object" };
+  const entries = sorted
+    .map((e) => {
+      const doc = e.description ? `  /** ${e.description.replace(/\*\//g, "*\\/")} */\n` : "";
+      return `${doc}  ${JSON.stringify(e.name)}: {\n    args: ${jsonSchemaToTS(e.inputSchema ?? loose, 2)};\n    data: ${jsonSchemaToTS(e.payloadSchema ?? loose, 2)};\n  };`;
+    })
+    .join("\n");
+  return (
+    `export interface GeneratedEventMap {\n${entries}\n}\n\n` +
+    `export type EventName = ${sorted.map((e) => JSON.stringify(e.name)).join(" | ")};\n\n` +
+    `export type EventArgs<N extends EventName> = GeneratedEventMap[N]["args"];\n` +
+    `export type EventData<N extends EventName> = GeneratedEventMap[N]["data"];\n`
+  );
 }
 
 /** Emit a union of resource-template URIs. */

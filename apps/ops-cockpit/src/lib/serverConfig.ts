@@ -9,6 +9,16 @@ export type { TargetSpec };
 export interface ServerEntry {
   name: string;
   spec: TargetSpec;
+  /**
+   * Try protocol 2026-07-28 first and fall back to the 2025-era handshake. Needed for events. Off by default: a stdio
+   * server that ignores requests before `initialize` makes the connect wait for the probe to time out.
+   */
+  modern?: boolean;
+}
+
+/** The protocol versions to offer a server (`ConnectionConfig.versions`). */
+export function versionsFor(entry: ServerEntry): readonly string[] | undefined {
+  return entry.modern ? ["2026-07-28", "2025-11-25"] : undefined;
 }
 
 const STORAGE_KEY = "ops-cockpit.servers.v1";

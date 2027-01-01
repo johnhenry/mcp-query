@@ -87,7 +87,8 @@ export function useEventTypes(server?: string, opts: UseEventTypesOptions = {}):
   useEffect(() => {
     if (opts.skip) return;
     for (const s of names) {
-      if (client.cache.isStale(keyOf(s)) && !client.cache.inflight(keyOf(s))) {
+      // A listing that is cached but that no interceptor has judged for this view yet is asked for too (no request: it is fresh).
+      if ((client.cache.isStale(keyOf(s)) || client.eventTypesView(s) === undefined) && !client.cache.inflight(keyOf(s))) {
         void client.listEvents(s, { staleTime: opts.staleTime }).catch(() => {});
       }
     }
@@ -95,10 +96,11 @@ export function useEventTypes(server?: string, opts: UseEventTypesOptions = {}):
   }, [client, opts.skip, opts.staleTime, names.join("\0"), flags]);
 
   const entries = names.map((s) => client.cache.getSnapshot(keyOf(s)));
+  const views = names.map((s) => client.eventTypesView(s));
   return {
-    types: entries.flatMap((e) => (e?.status === "success" ? ((e.data as ServerEventType[] | undefined) ?? []) : [])),
-    error: entries.find((e) => e?.status === "error")?.error as MCPError | undefined,
-    isLoading: !opts.skip && names.length > 0 && entries.some((e) => !e || e.status === "fetching" || e.status === "idle"),
+    types: entries.flatMap((e, i) => views[i]?.types ?? (views[i] === null && e?.status === "success" ? ((e.data as ServerEventType[] | undefined) ?? []) : [])),
+    error: (entries.find((e) => e?.status === "error")?.error as MCPError | undefined) ?? views.find((v) => v?.error)?.error,
+    isLoading: !opts.skip && names.length > 0 && entries.some((e, i) => !views[i]?.error && (!e || e.status === "fetching" || e.status === "idle")),
     isStale: names.some((s) => client.cache.isStale(keyOf(s))),
     refetch,
   };

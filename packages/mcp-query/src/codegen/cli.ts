@@ -8,18 +8,40 @@
 
 import { isEntryPoint } from "../cli/entry.js";
 import { writeFile } from "node:fs/promises";
-import { Client, type VersionNegotiationOptions } from "@modelcontextprotocol/client";
+import { CLIENT_CAPABILITIES_META_KEY, Client, type VersionNegotiationOptions } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+import { EVENTS_EXT, ListEventsResultSchema } from "../core/eventsExt.js";
 import {
+  generateEventTypes,
   generateToolTypes,
   generatePromptTypes,
   generateTemplateTypes,
   type ToolLike,
   type PromptLike,
   type TemplateLike,
+  type EventLike,
 } from "./generate.js";
 
-/** Drain tools (and, when available, prompts + resource templates) and generate types. */
+/** Every page of `events/list`. The extension needs a 2026-07-28 connection: without one the types are left out, with a note. */
+async function listEventTypes(client: Client): Promise<EventLike[]> {
+  const out: EventLike[] = [];
+  try {
+    let cursor: string | undefined;
+    for (let page = 0; page < 100; page++) {
+      const _meta = { [CLIENT_CAPABILITIES_META_KEY]: { extensions: { [EVENTS_EXT]: {} } } };
+      const res = await client.request({ method: "events/list", params: { ...(cursor ? { cursor } : {}), _meta } } as never, ListEventsResultSchema as never) as { events: EventLike[]; nextCursor?: string };
+      out.push(...res.events);
+      cursor = res.nextCursor;
+      if (!cursor) break;
+    }
+  } catch (e) {
+    console.error(`no event types generated: events/list failed (${e instanceof Error ? e.message : String(e)}). Events need protocol 2026-07-28: try --negotiate auto`);
+    return [];
+  }
+  return out;
+}
+
+/** Drain tools (and, when available, prompts, resource templates and event types) and generate types. */
 export async function generateFromClient(client: Client): Promise<string> {
   const caps = client.getServerCapabilities() ?? {};
   // v2 listTools auto-aggregates every page when called without a cursor.
@@ -34,7 +56,9 @@ export async function generateFromClient(client: Client): Promise<string> {
       .resourceTemplates as TemplateLike[];
   }
 
-  return [generateToolTypes(tools), generatePromptTypes(prompts), generateTemplateTypes(templates)]
+  const events = caps.extensions?.[EVENTS_EXT] ? await listEventTypes(client) : [];
+
+  return [generateToolTypes(tools), generatePromptTypes(prompts), generateTemplateTypes(templates), generateEventTypes(events)]
     .filter(Boolean)
     .join("\n");
 }

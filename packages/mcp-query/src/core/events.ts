@@ -8,14 +8,14 @@
 //                gap in its snapshot instead of swallowing it, and a malformed event as a
 //                rejection. With `mode: "stream"` the same
 //                subscription is fed by push (`events/stream`) through the MCP SDK's own Events
-//                runtime (SDK >= 2.6.0, opt-in via `MCPClientConfig.eventsSdk`, see eventsSdk.ts).
+//                runtime (SDK >= 2.6.0, opt-in via `MCPClientConfig.eventsSdk`, see eventsSdk.ts); with
+//                `mode: "webhook"` by signed POSTs to the app's own callback URL, on the same runtime.
 //
 // Every wire call (the list, each poll, opening a stream) and every pushed event is a
 // `kind: "event"` operation through the interceptor chain (see MCPClient), so a gateway sees and
 // can veto/redact each batch.
 //
-// `events/subscribe` (webhook) is specified but not driven here; see docs/api.md. Event payloads are untrusted data (spec "Security Considerations"):
-// treat `data` like a tool result before it reaches a model.
+// Event payloads are untrusted data (spec "Security Considerations"): treat `data` like a tool result before it reaches a model.
 
 import { CLIENT_CAPABILITIES_META_KEY } from "@modelcontextprotocol/client";
 import type { MCPCache } from "./cache.js";
@@ -33,7 +33,7 @@ import {
   type PollEventsResult,
 } from "./eventsExt.js";
 import { sdkSupportsEventMethods } from "./eventsProbe.js";
-import { eventsSdkNotConfigured, eventsSdkUnavailable, type SdkEventSubscription } from "./eventsSdk.js";
+import { eventsSdkNotConfigured, eventsSdkUnavailable, type SdkDeliveryStatus, type SdkEventSubscription } from "./eventsSdk.js";
 import type { Operation } from "./interceptors.js";
 import type { CacheKey } from "./keys.js";
 import { serverTag, type Tag } from "./tags.js";
@@ -133,8 +133,10 @@ export interface EventsSnapshot {
   rejections: readonly EventRejection[];
   /** The server's last suggested poll interval (ms). */
   nextPollMs?: number;
-  /** `Date.now()` of the last successful poll; for push, of the stream opening or the last delivered event. */
+  /** `Date.now()` of the last successful poll; for push and webhook, of the subscription opening or the last delivered event. */
   lastPollAt?: number;
+  /** Webhook only: delivery health as the server reported it when the subscription was last refreshed. */
+  deliveryStatus?: SdkDeliveryStatus;
   /** Set when `status` is `"error"`, and carries the last transient failure while `"reconnecting"`. */
   error?: MCPError;
 }
@@ -145,8 +147,12 @@ export interface EventsOpts {
    * runtime. `"stream"` needs `MCPClientConfig.eventsSdk` (SDK >= 2.6.0) and an event type that offers
    * `push`; without `eventsSdk` it throws an `MCPError`. It never falls back to polling by itself.
    * `maxEvents`, `pollFloorMs` and `fallbackPollMs` apply to polling only.
+   *
+   * `"webhook"`: the server POSTs signed events to this process (`events/subscribe`), for a backend with a public
+   * https address. Needs `eventsSdk`, the connection's `eventsWebhook: { url }`, and
+   * `createEventWebhookHandler` (from `@johnhenry/mcp-query/server`) mounted at that URL.
    */
-  mode?: "poll" | "stream";
+  mode?: "poll" | "stream" | "webhook";
   /** Resume from this position (a cursor you persisted); `null`/absent = start from now. */
   cursor?: string | null;
   /** Ends the subscription when aborted. */
@@ -300,15 +306,21 @@ export class EventsController {
 
   /** Start a subscription. Throws synchronously on a programmer error (unknown server, unsupported or unconfigured mode). */
   open(server: string, name: string, input: Record<string, unknown>, opts: EventsOpts = {}): EventSubscription {
-    if (opts.mode === "stream" && !this.host.streamEnabled) throw eventsSdkNotConfigured(server);
-    if (opts.mode !== undefined && opts.mode !== "poll" && opts.mode !== "stream") {
-      throw new MCPError("protocol", `unknown events mode ${JSON.stringify(opts.mode)} (expected "poll" or "stream")`, server);
+    const mode = opts.mode ?? "poll";
+    if (mode !== "poll" && mode !== "stream" && mode !== "webhook") {
+      throw new MCPError("protocol", `unknown events mode ${JSON.stringify(mode)} (expected "poll", "stream" or "webhook")`, server);
     }
-    if (!this.host.connection(server)) {
+    if (mode !== "poll" && !this.host.streamEnabled) throw eventsSdkNotConfigured(server, mode);
+    const conn = this.host.connection(server);
+    if (!conn) {
       const known = this.host.connections().map((c) => c.name).join(", ") || "(none)";
       throw new MCPError("protocol", `unknown server "${server}"; configured: ${known}`, server);
     }
-    const sub = new (opts.mode === "stream" ? StreamSubscription : PollSubscription)(this, this.host, server, name, input, opts);
+    if (mode === "webhook" && !conn.eventsWebhook) {
+      throw new MCPError("protocol", `events mode "webhook" needs \`eventsWebhook: { url }\` in the connection config of "${server}"`, server);
+    }
+    const Subscription = mode === "poll" ? PollSubscription : mode === "stream" ? StreamSubscription : WebhookSubscription;
+    const sub = new Subscription(this, this.host, server, name, input, opts);
     this.active.add(sub);
     void sub.done.then(() => this.active.delete(sub));
     return sub;
@@ -423,7 +435,7 @@ export class EventsController {
 abstract class BaseSubscription implements EventSubscription {
   readonly done: Promise<void>;
 
-  private snap: EventsSnapshot;
+  protected snap: EventsSnapshot;
   private readonly listeners = new Set<() => void>();
   protected readonly ac = new AbortController();
   protected cursor: string | null;
@@ -446,7 +458,7 @@ abstract class BaseSubscription implements EventSubscription {
   protected readonly retryMax: number;
 
   /** The delivery mode the event type must offer. */
-  protected abstract readonly delivery: "poll" | "push";
+  protected abstract readonly delivery: "poll" | "push" | "webhook";
   protected abstract step(): Promise<number>;
 
   constructor(
@@ -676,7 +688,7 @@ abstract class BaseSubscription implements EventSubscription {
   }
 
   protected notOffered(offered: readonly string[]): MCPError {
-    const instead = this.delivery === "push" && offered.includes("poll") ? `; use mode "poll"` : "";
+    const instead = this.delivery !== "poll" && offered.includes("poll") ? `; use mode "poll"` : "";
     return new MCPError(
       "protocol",
       `event type "${this.name}" on "${this.server}" does not offer ${this.delivery} delivery (offers: ${offered.join(", ")})${instead}`,
@@ -763,6 +775,7 @@ class PollSubscription extends BaseSubscription {
       method: "events/poll",
       args: { ...this.input },
       context: this.opts.context,
+      signal: this.ac.signal,
       state: {},
     };
     // One malformed entry must not fail the batch: the poll would be repeated from the same cursor for good.
@@ -808,6 +821,8 @@ class PollSubscription extends BaseSubscription {
   }
 }
 
+const sameStatus = (a: SdkDeliveryStatus | undefined, b: SdkDeliveryStatus | undefined) => a === b || JSON.stringify(a) === JSON.stringify(b);
+
 /** A stream that stayed open this long was healthy: the next failure starts the backoff over. */
 const STABLE_STREAM_MS = 5000;
 
@@ -818,7 +833,7 @@ const STABLE_STREAM_MS = 5000;
  * one resubscribes from the last cursor with the same backoff polling uses.
  */
 class StreamSubscription extends BaseSubscription {
-  protected readonly delivery = "push";
+  protected readonly delivery: "push" | "webhook" = "push";
   /** A stream was open before, so a type without replay may have missed events since. */
   private opened = false;
 
@@ -826,14 +841,14 @@ class StreamSubscription extends BaseSubscription {
     await super.preflight();
     const conn = await this.controller.ready(this.server);
     if (!conn.eventsExtension?.supported) {
-      throw eventsSdkUnavailable(this.server, conn.eventsSdkError ?? new Error("the installed SDK client did not take the extension"));
+      throw eventsSdkUnavailable(this.server, conn.eventsSdkError ?? new Error("the installed SDK client did not take the extension"), this.opts.mode);
     }
   }
 
   protected async step(): Promise<number> {
     const conn = await this.controller.ready(this.server);
     const ext = conn.eventsExtension;
-    if (!ext) throw eventsSdkUnavailable(this.server, conn.eventsSdkError ?? new Error("the extension is not installed"));
+    if (!ext) throw eventsSdkUnavailable(this.server, conn.eventsSdkError ?? new Error("the extension is not installed"), this.opts.mode);
     const release = conn.retain();
     let sub: SdkEventSubscription | undefined;
     let openedAt: number | undefined;
@@ -842,13 +857,14 @@ class StreamSubscription extends BaseSubscription {
     this.ac.signal.addEventListener("abort", cancel, { once: true });
     try {
       const sent = this.cursor;
-      const first = await this.chain("events/stream", async (args) => {
+      const method = this.delivery === "webhook" ? "events/subscribe" : "events/stream";
+      const first = await this.chain(method, async (args) => {
         cancel(); // an interceptor that retries `next()` must not leave the first stream open
         sub = await this.orAborted(
           ext.subscribe({
             name: this.name,
             arguments: args,
-            delivery: "push",
+            delivery: this.delivery,
             cursor: sent,
             ...(sent !== null && this.opts.maxAgeMs !== undefined ? { maxAgeMs: this.opts.maxAgeMs } : {}),
             onGap: (cursor) => {
@@ -859,7 +875,7 @@ class StreamSubscription extends BaseSubscription {
         return { events: [], cursor: sub.cursor };
       });
       if (this.ended) return 0;
-      if (!sub) throw new MCPError("protocol", "an interceptor answered events/stream without opening the stream", this.server, EVENTS_ERROR.Unsupported);
+      if (!sub) throw new MCPError("protocol", "an interceptor answered the subscription without opening it", this.server, EVENTS_ERROR.Unsupported);
       openedAt = Date.now();
       this.relisted = false;
       this.schemaChanges = 0;
@@ -873,6 +889,8 @@ class StreamSubscription extends BaseSubscription {
       let waiting = false;
       const syncCursor = () => {
         const at = (sub as SdkEventSubscription).cursor;
+        const health = (sub as SdkEventSubscription).deliveryStatus;
+        if (!this.ended && !sameStatus(health, this.snap.deliveryStatus)) this.patch({ deliveryStatus: health });
         if (waiting && !this.ended && at !== null && at !== this.cursor) this.ingest({ events: [], cursor: at }, this.cursor);
       };
       sync = setInterval(syncCursor, CURSOR_SYNC_MS);
@@ -911,7 +929,7 @@ class StreamSubscription extends BaseSubscription {
 
   /** One `kind: "event"` operation, shaped like a poll: the arguments in, a poll result out. */
   private async chain(method: string, exec: (args: Record<string, unknown>) => Promise<PollEventsResult>): Promise<PollEventsResult> {
-    const op: Operation = { kind: "event", peer: this.server, target: this.name, method, args: { ...this.input }, context: this.opts.context, state: {} };
+    const op: Operation = { kind: "event", peer: this.server, target: this.name, method, args: { ...this.input }, context: this.opts.context, signal: this.ac.signal, state: {} };
     return (await this.host.run(op, (o) => exec((o.args ?? {}) as Record<string, unknown>))) as PollEventsResult;
   }
 
@@ -935,4 +953,13 @@ class StreamSubscription extends BaseSubscription {
       );
     });
   }
+}
+
+/**
+ * `events/subscribe` on the same SDK runtime: the server POSTs signed events to the connection's `eventsWebhook.url`,
+ * the SDK's handler verifies them and feeds them in here, and it refreshes the grant before it ends. Ending the last
+ * subscription to a type with the same arguments sends `events/unsubscribe`.
+ */
+class WebhookSubscription extends StreamSubscription {
+  protected override readonly delivery = "webhook";
 }

@@ -21,6 +21,7 @@ export function ControlBar({
   const [command, setCommand] = useState("npx");
   const [argsText, setArgsText] = useState("-y @modelcontextprotocol/server-everything");
   const [url, setUrl] = useState("");
+  const [modern, setModern] = useState(false);
 
   function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -30,7 +31,7 @@ export function ControlBar({
       transport === "stdio"
         ? { transport, command: command.trim(), args: argsText.trim() ? argsText.trim().split(/\s+/) : [] }
         : { transport, url: url.trim() };
-    onAdd({ name: trimmed, spec });
+    onAdd({ name: trimmed, spec, ...(modern ? { modern } : {}) });
     setName("");
     setOpen(false);
   }
@@ -72,6 +73,10 @@ export function ControlBar({
           ) : (
             <input className="addform__url" placeholder="https://… (or mcp-gate endpoint)" value={url} onChange={(e) => setUrl(e.target.value)} />
           )}
+          <label className="controlbar__interval" title="Needed for events. Falls back to the older handshake.">
+            <input type="checkbox" checked={modern} onChange={(e) => setModern(e.target.checked)} />
+            try 2026-07-28
+          </label>
           <button type="submit" className="btn">
             add
           </button>

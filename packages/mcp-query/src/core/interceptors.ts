@@ -32,8 +32,10 @@ import type { ToolInteraction } from "./interaction.js";
  * - `prompt` prompts/get (`target` = prompt name, `args` = its arguments)
  * - `skill`  a skills-extension call; `method` says which (`skills/list`, `skills/get`, `skills/read`)
  * - `event`  an events-extension call; `method` says which (`events/list`: `target` = `events`;
- *            `events/poll`: `target` = the event name, `args` = the subscription arguments, and the
- *            "result" is the poll result `{ events, cursor, truncated, ... }`: filter or redact `events[].data`)
+ *            `events/poll`, `events/stream`, `events/subscribe` (opening a push or webhook subscription) and
+ *            `notifications/events/event` (each event those deliver): `target` = the event name, `args` = the
+ *            subscription arguments, and the "result" is a poll result `{ events, cursor, truncated, ... }`: filter or
+ *            redact `events[].data`)
  * - `task`   a tasks-extension call a gateway re-serves (`tasks/get`, `tasks/update`, `tasks/cancel`); `target` is the
  *            name of the tool that started the task, `args` carries the upstream `taskId` (#82)
  * - `extension` any other extension method a gateway passes through on an explicit allowlist; `target` is the method
@@ -58,6 +60,8 @@ export interface Operation {
   context?: CallContext;
   /** MRTR retry params the caller carried (gateway `interactions: "forward"`); undefined otherwise. */
   interaction?: ToolInteraction;
+  /** Aborts when whoever asked for this operation no longer wants it (a closed events subscription). An interceptor that waits should stop then. */
+  signal?: AbortSignal;
   /** Scratch bag for interceptors to thread data down the chain (e.g. a span, start time). */
   readonly state: Record<string, unknown>;
 }

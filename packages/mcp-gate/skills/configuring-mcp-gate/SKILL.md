@@ -81,6 +81,11 @@ unless you mean to replace them.
 `g` is always added to the flags. Test patterns against real output; a pattern that is too broad
 hides useful data, and one that is too narrow leaks.
 
+## Events
+
+`policy.events` takes `{ allow?, deny?, approve? }` globs over `<upstream>.<event name>` for the events extension,
+and `rateLimit.eventsPerMinute` limits each event subscription (see "Events" in the README).
+
 ## Skills policy and the gate's own skills
 
 `policy.skills` takes `{ allow?, deny?, approve? }` globs over `<upstream>.<skill-path>` and governs
