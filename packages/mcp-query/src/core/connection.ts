@@ -182,6 +182,8 @@ export class ServerConnection {
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   /** Counts `close()` calls: a (re)connect that was under way during one must not bring the connection back. */
   private closes = 0;
+  /** The transport as the SDK client got it. */
+  private transport?: Transport;
   private relistGen: Partial<Record<"tools" | "resources" | "prompts", number>> = {};
   private idle = false; // slept by idle eviction (re-wakes on next use)
   private idleTimer?: ReturnType<typeof setTimeout>;
@@ -379,7 +381,7 @@ export class ServerConnection {
     const t = this.cfg.transport(ctx);
     this.rawTransport = t; // the instrumented wrapper doesn't forward `sessionId`
     const tapped = this.deps.onMessage ? instrumentTransport(t, (ev) => this.deps.onMessage!(this.name, this.deps.carryUploadRequests ? { ...ev, message: redactFiles(ev.message) } : ev)) : t;
-    return this.deps.carryUploadRequests ? carryUploadRequests(tapped) : tapped;
+    return (this.transport = this.deps.carryUploadRequests ? carryUploadRequests(tapped) : tapped);
   }
 
   /**
@@ -406,7 +408,7 @@ export class ServerConnection {
     const closes = this.closes;
     this.setState("connecting");
     try {
-      await this.establish();
+      await this.establish(closes);
       this.throwIfClosed(closes);
       this.setState("initializing");
       await this.refreshAll();
@@ -434,7 +436,16 @@ export class ServerConnection {
     if (!this.closing) return; // connected anew since
     await this.listen.stop();
     await this.client.close().catch(() => {});
-    await this.rawTransport?.close().catch(() => {}); // the client has forgotten a transport it was closed on before start() ended
+    await this.closeTransport(); // the client has forgotten a transport it was closed on before start() ended
+  }
+
+  /** Close the transport itself, past the SDK client. A custom one may throw here, or return no promise. */
+  private async closeTransport(): Promise<void> {
+    try {
+      await this.transport?.close();
+    } catch {
+      /* gone either way */
+    }
   }
 
   /**
@@ -445,7 +456,7 @@ export class ServerConnection {
    *  2. Otherwise a fresh connect: reuse the last negotiation verdict when we
    *     have one (`prior`), else probe/handshake per `versionNegotiation`.
    */
-  private async establish(): Promise<void> {
+  private async establish(closes: number): Promise<void> {
     if (await this.loadEventsSdk()) this.client = this.makeClient();
     const store = this.cfg.sessionStore;
     const saved = store ? await store.get() : undefined;
@@ -475,10 +486,12 @@ export class ServerConnection {
         // fresh connect below overwrites the record anyway; a failed one leaves the old
         // (possibly still-valid) id in place for the next attempt.
         await this.client.close().catch(() => {});
+        this.throwIfClosed(closes); // no second attempt then
         this.client = this.makeClient();
       }
     }
     if (await this.seedFromCard()) this.client = this.makeClient();
+    this.throwIfClosed(closes);
     this.wireNotifications();
     // Every fresh connect re-negotiates (probe + capability fetch): reconnects
     // MUST see capability changes, so a cached era verdict (`prior`) is not
@@ -489,7 +502,7 @@ export class ServerConnection {
     try {
       await this.client.connect(transport);
     } catch (err) {
-      if (!this.cardVersions) throw err;
+      if (!this.cardVersions || closes !== this.closes) throw err;
       // The card is advisory and may be stale: retry once with the connection's own configuration.
       this.cardVersions = undefined;
       await this.client.close().catch(() => {});
@@ -502,6 +515,7 @@ export class ServerConnection {
         throw err2;
       }
     }
+    this.throwIfClosed(closes); // a closed client has forgotten the capabilities: nothing worth saving below
     this.capabilities = this.client.getServerCapabilities() ?? {};
     this.protocolVersion = this.client.getServerVersion()?.version ?? "";
     const sessionId = this.rawTransport?.sessionId;
@@ -548,7 +562,7 @@ export class ServerConnection {
       await this.listen.stop();
       this.throwIfClosed(closes);
       this.client = this.makeClient();
-      await this.establish(); // resumes the session where possible, else re-negotiates
+      await this.establish(closes); // resumes the session where possible, else re-negotiates
       this.throwIfClosed(closes);
       this.reconcileCapabilities(before, this.capabilities);
       await this.refreshAll(); // re-list: surface may have changed
@@ -580,7 +594,11 @@ export class ServerConnection {
       this.idleTimer = undefined;
     }
     await this.listen.stop();
+    // While the SDK negotiates the version, its client does not hold the transport yet: closing the client would leave the
+    // server process and every waiting caller until the probe times out.
+    const negotiating = !this.client.transport;
     await this.client.close().catch(() => {});
+    if (negotiating) await this.closeTransport();
     this.setState("closed");
   }
 
