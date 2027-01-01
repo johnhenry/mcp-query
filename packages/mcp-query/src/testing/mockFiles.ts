@@ -108,6 +108,4 @@ export interface MockFilesSpec {
   uploadRequest?: Record<string, unknown>;
   /** Issue a second upload request on the retry (to test the client refuses it). */
   repeatUploadRequest?: boolean;
-  /** @deprecated Use `repeatUploadRequest`. */
-  repeatUploadRequired?: boolean;
 }

@@ -90,9 +90,6 @@ export interface UploadRequestShape {
   [key: string]: unknown;
 }
 
-/** @deprecated Renamed to {@link UploadRequestShape}, whose shape follows the current draft. Removed in a later release. */
-export type UploadRequiredShape = UploadRequestShape;
-
 /** The raw `uploads` member of an upload request (unvalidated); undefined when absent or `null`. */
 function uploadsOf(value: unknown): unknown {
   if (typeof value !== "object" || value === null || (value as { resultType?: unknown }).resultType !== "input_required") return undefined;
@@ -108,12 +105,6 @@ function uploadsOf(value: unknown): unknown {
 export function isUploadRequest(value: unknown): value is UploadRequestShape {
   return uploadsOf(value) !== undefined;
 }
-
-/**
- * @deprecated Use {@link isUploadRequest}. Kept for one release so imports do not break. It recognises the current
- * draft's upload request, not the `resultType: "upload_required"` the draft removed on 2026-12-14.
- */
-export const isUploadRequiredResult = isUploadRequest;
 
 /** The raw upload target list of an upload request (entries unvalidated), or undefined if it is not a list. */
 export function uploadTargetsOf(request: UploadRequestShape): unknown[] | undefined {
@@ -141,8 +132,6 @@ export interface ExperimentalFilesOptions {
   allowInsecureLocalhost?: boolean;
   /** Permit targets on private, link-local, loopback or otherwise non-global addresses. Default false. */
   allowPrivateAddresses?: boolean;
-  /** Host globs (`files.example.com`, `*.storage.example.com`) a target with `credentials: "include"` may name. Default none: `include` targets are refused. */
-  credentialHosts?: string[];
   /** Host globs every target must match (client-side allowlist; the gate has its own). Default: any public host. */
   allowedHosts?: string[];
   /**
@@ -157,6 +146,23 @@ export interface ExperimentalFilesOptions {
   timeoutMs?: number;
   /** Clock, for `expiresAt` checks. Default `Date.now`. */
   now?: () => number;
+}
+
+/**
+ * Where a connection sends its MCP requests and with which credential (`ConnectionConfig.experimental.files`). Targets
+ * given as a `path`, and targets with `credentials: "include"`, are refused without it: the transport a connection uses
+ * does not reveal either. Ignored on stdio, which has no address: the draft allows only `url` targets with `omit` there.
+ */
+export interface FilesEndpoint {
+  /** The URL MCP requests go to (after redirects, if it redirects). A target's `path` is appended to it. */
+  mcpAddress: string | URL;
+  /** The server's canonical URI, if authorization told you one. An `include` target's `url` must have its origin. Default: `mcpAddress`. */
+  canonicalUri?: string | URL;
+  /**
+   * The `Authorization` header value the MCP requests carry (`Bearer ...`), read for each transfer. Sent only with an
+   * `include` target. Absent: `include` targets are refused. Return undefined when requests carry none.
+   */
+  authorization?: string | (() => string | undefined | Promise<string | undefined>);
 }
 
 /** Audit detail of a files step. Names, sizes, digests and hosts only: never content, never a URL. */
@@ -296,7 +302,8 @@ export class FileTargetError extends Error {
 export interface TargetCheckOptions {
   allowInsecureLocalhost?: boolean;
   allowPrivateAddresses?: boolean;
-  credentialHosts?: readonly string[];
+  /** The connection's MCP address and canonical URI. Absent (stdio, or not configured): `path` and `include` targets are refused. */
+  endpoint?: FilesEndpoint;
   allowedHosts?: readonly string[];
   /** Milliseconds since the epoch. */
   now: number;
@@ -315,6 +322,11 @@ const PROXY_STEERING = new Set(["forwarded", "x-original-url", "x-rewrite-url", 
 const FORM_HEADERS = new Set(["content-type", "content-encoding", "content-range", "content-digest", "repr-digest"]);
 const TOKEN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 
+/** The draft's `path` grammar: `1*( "/" segment )`; `.` and `..` segments are refused separately. */
+const TARGET_PATH = /^(?:\/[A-Za-z0-9\-_~.]+)+$/;
+/** Control characters (tab excepted) and anything a header cannot carry. */
+const BAD_HEADER_VALUE = /[^\t\u0020-\u007e\u0080-\u00ff]/;
+
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 export interface CheckedTarget {
@@ -327,25 +339,26 @@ export interface CheckedTarget {
 
 /**
  * Validate one upload or download target against the draft's "Targets" rules, plus the safety
- * options. Synchronous: DNS resolution (`resolveHost`) is applied by the caller. `path` targets are
- * refused (they resolve against the MCP address, which this client does not track: unverified, not implemented).
- * A `null` member is treated as absent.
+ * options. Synchronous: DNS resolution (`resolveHost`) is applied by the caller. `path` and `credentials: "include"`
+ * targets need `endpoint`. A `null` member is treated as absent.
  */
 export function checkTarget(raw: unknown, direction: "upload" | "download", o: TargetCheckOptions): CheckedTarget {
   if (!isRecord(raw)) throw new FileTargetError("not-an-object");
-  const t: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(raw)) if (v !== null && v !== undefined) t[k] = v;
-  const allowed = direction === "upload" ? TARGET_KEYS_UPLOAD : TARGET_KEYS_DOWNLOAD;
-  for (const k of Object.keys(t)) if (!allowed.includes(k)) throw new FileTargetError("unknown-member");
+  const t = members(raw, direction === "upload" ? TARGET_KEYS_UPLOAD : TARGET_KEYS_DOWNLOAD);
   const hasUrl = t.url !== undefined;
   const hasPath = t.path !== undefined;
   if (hasUrl === hasPath) throw new FileTargetError("needs-exactly-one-of-url-and-path");
-  if (hasPath) throw new FileTargetError("path-target-unsupported", "file target refused: path targets are not supported by this client");
-  if (typeof t.url !== "string") throw new FileTargetError("url-not-a-string");
   if (t.credentials !== "omit" && t.credentials !== "include") throw new FileTargetError("bad-credentials");
   if (direction === "upload" && typeof t.fileId !== "string") throw new FileTargetError("missing-fileId");
   if (direction === "download" && (typeof t.mimeType !== "string" || typeof t.size !== "number" || !Number.isInteger(t.size) || t.size < 0)) {
     throw new FileTargetError("bad-download-metadata");
+  }
+  if (direction === "download") {
+    if (t.name !== undefined && typeof t.name !== "string") throw new FileTargetError("bad-download-metadata");
+    if (t.digest !== undefined) {
+      const d = isRecord(t.digest) ? members(t.digest, ["algorithm", "value"]) : {};
+      if (d.algorithm !== "sha-256" || typeof d.value !== "string") throw new FileTargetError("bad-digest");
+    }
   }
   const method = direction === "download" ? "GET" : t.method === undefined ? "PUT" : t.method;
   if (method !== "PUT" && method !== "POST" && method !== "GET") throw new FileTargetError("bad-method");
@@ -354,21 +367,29 @@ export function checkTarget(raw: unknown, direction: "upload" | "download", o: T
     checkForm(t.form);
   }
 
+  const include = t.credentials === "include";
   let url: URL;
-  try {
-    url = new URL(t.url);
-  } catch {
-    throw new FileTargetError("unparseable-url");
+  if (hasPath) {
+    url = resolvePath(t.path, o.endpoint);
+  } else {
+    if (typeof t.url !== "string") throw new FileTargetError("url-not-a-string");
+    try {
+      url = new URL(t.url);
+    } catch {
+      throw new FileTargetError("unparseable-url");
+    }
+    if (url.username || url.password) throw new FileTargetError("userinfo-in-url");
   }
-  if (url.username || url.password) throw new FileTargetError("userinfo-in-url");
   const loopback = isLoopbackHost(url.hostname);
   if (url.protocol === "http:") {
-    if (!(loopback && o.allowInsecureLocalhost)) throw new FileTargetError("insecure-scheme", "file target refused: only https targets are accepted (http only for loopback with allowInsecureLocalhost)");
+    // A `path` target has the MCP address's own scheme, which the host chose: http is fine there on loopback.
+    if (!(loopback && (o.allowInsecureLocalhost || hasPath))) throw new FileTargetError("insecure-scheme", "file target refused: only https targets are accepted (http only for loopback with allowInsecureLocalhost)");
   } else if (url.protocol !== "https:") {
     throw new FileTargetError("unsupported-scheme");
   }
   const host = url.hostname;
-  if (!o.allowPrivateAddresses && !(loopback && o.allowInsecureLocalhost) && (loopback || isNonGlobalAddress(host))) {
+  // The MCP address itself may be private (an internal server): a `path` under it reaches nothing new.
+  if (!hasPath && !o.allowPrivateAddresses && !(loopback && o.allowInsecureLocalhost) && (loopback || isNonGlobalAddress(host))) {
     throw new FileTargetError("private-address", "file target refused: the host is a loopback, private or link-local address");
   }
   if (o.allowedHosts && o.allowedHosts.length > 0 && !hostMatches(host, o.allowedHosts)) throw new FileTargetError("host-not-allowed");
@@ -376,17 +397,21 @@ export function checkTarget(raw: unknown, direction: "upload" | "download", o: T
   const headers: Record<string, string> = {};
   const hdrs = t.headers;
   if (hdrs !== undefined && !isRecord(hdrs)) throw new FileTargetError("bad-headers");
-  const include = t.credentials === "include";
   for (const [name, value] of Object.entries(isRecord(hdrs) ? hdrs : {})) {
     const n = name.toLowerCase();
-    if (typeof value !== "string" || !TOKEN.test(name) || /[\r\n\0]/.test(value)) throw new FileTargetError("bad-header");
+    if (typeof value !== "string" || !TOKEN.test(name) || BAD_HEADER_VALUE.test(value)) throw new FileTargetError("bad-header");
     if (FORBIDDEN_HEADERS.has(n) || n.startsWith("proxy-") || n.startsWith("sec-")) throw new FileTargetError("forbidden-header");
-    if (include && (PROXY_STEERING.has(n) || n.startsWith("x-forwarded-"))) throw new FileTargetError("proxy-steering-header");
+    if ((include || hasPath) && (PROXY_STEERING.has(n) || n.startsWith("x-forwarded-"))) throw new FileTargetError("proxy-steering-header");
     if (t.form !== undefined && FORM_HEADERS.has(n)) throw new FileTargetError("form-header");
     headers[name] = value;
   }
-  if (include && !hostMatches(host, o.credentialHosts)) {
-    throw new FileTargetError("credentials-host-not-allowed", "file target refused: credentials \"include\" is only honoured for hosts on credentialHosts");
+  if (include) {
+    if (!hasPath && !(o.endpoint && url.origin === endpointUrl(o.endpoint.canonicalUri ?? o.endpoint.mcpAddress).origin)) {
+      throw new FileTargetError("credentials-origin", "file target refused: credentials \"include\" is only honoured on the MCP server's own origin (the connection's experimental.files.mcpAddress or canonicalUri)");
+    }
+    if (o.endpoint?.authorization === undefined) {
+      throw new FileTargetError("no-credential", "file target refused: it asks for the MCP credential, and the connection's experimental.files.authorization is not set");
+    }
   }
   let expiresAtMs: number | undefined;
   if (t.expiresAt !== undefined) {
@@ -398,11 +423,45 @@ export function checkTarget(raw: unknown, direction: "upload" | "download", o: T
   return { url, method, headers, credentials: t.credentials, ...(expiresAtMs !== undefined ? { expiresAtMs } : {}) };
 }
 
+/** The members of `v`, `null` ones left out (the draft reads them as absent). Throws on one that is not in `allowed`. */
+function members(v: Record<string, unknown>, allowed: readonly string[]): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, x] of Object.entries(v)) {
+    if (x === null || x === undefined) continue;
+    if (!allowed.includes(k)) throw new FileTargetError("unknown-member");
+    out[k] = x;
+  }
+  return out;
+}
+
+function endpointUrl(v: string | URL): URL {
+  try {
+    return new URL(v);
+  } catch {
+    throw new FileTargetError("bad-mcp-address", "file target refused: the connection's experimental.files has an address that is not a URL");
+  }
+}
+
+/** Append a target's `path` to the path of the MCP address, before its query. */
+function resolvePath(path: unknown, endpoint: FilesEndpoint | undefined): URL {
+  if (typeof path !== "string" || !TARGET_PATH.test(path) || path.split("/").some((s) => s === "." || s === "..")) throw new FileTargetError("bad-path");
+  if (!endpoint) {
+    throw new FileTargetError("no-mcp-address", "file target refused: a path target needs the connection's experimental.files.mcpAddress (a stdio server has none)");
+  }
+  const url = endpointUrl(endpoint.mcpAddress);
+  url.pathname = url.pathname.replace(/\/$/, "") + path;
+  url.hash = url.username = url.password = "";
+  return url;
+}
+
 function checkForm(form: unknown): void {
-  if (!isRecord(form) || !Array.isArray(form.fields) || typeof form.fileField !== "string") throw new FileTargetError("bad-form");
+  if (!isRecord(form)) throw new FileTargetError("bad-form");
+  members(form, ["fields", "fileField"]);
+  if (!Array.isArray(form.fields) || typeof form.fileField !== "string") throw new FileTargetError("bad-form");
   const bad = (s: string) => s === "" || /[\u0000-\u001f\u007f"\\]/.test(s);
   if (bad(form.fileField)) throw new FileTargetError("bad-form");
   for (const f of form.fields) {
+    if (isRecord(f)) members(f, ["name", "value"]);
     if (!isRecord(f) || typeof f.name !== "string" || typeof f.value !== "string") throw new FileTargetError("bad-form");
     if (bad(f.name) || f.name === form.fileField || /[\r\n\0]/.test(f.value)) throw new FileTargetError("bad-form");
   }
@@ -415,6 +474,18 @@ export function downloadsOf(result: unknown): unknown[] {
   const meta = (result as { _meta?: Record<string, unknown> } | null | undefined)?._meta;
   const d = (meta?.[FILES_EXT] as { downloads?: unknown } | undefined)?.downloads;
   return Array.isArray(d) ? d : [];
+}
+
+/**
+ * A tool result as a gateway may hand it to its own caller: without download targets that only the gateway can fetch,
+ * a `path` (relative to the address the gateway itself connects to) and one that needs the gateway's credential.
+ */
+export function withoutLocalDownloads<T>(result: T): T {
+  const downloads = downloadsOf(result);
+  const kept = downloads.filter((d) => isRecord(d) && (d.path ?? undefined) === undefined && d.credentials !== "include");
+  if (kept.length === downloads.length) return result;
+  const meta = (result as { _meta: Record<string, unknown> })._meta;
+  return { ...result, _meta: { ...meta, [FILES_EXT]: { ...(meta[FILES_EXT] as object), downloads: kept } } };
 }
 
 /**

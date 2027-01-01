@@ -2,11 +2,11 @@
 // a local HTTP sink. Everything here runs against the installed SDK as it is, on 2.0.0 and newer (the sdk-matrix job).
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { StreamableHTTPClientTransport, type Transport } from "@modelcontextprotocol/client";
+import { ProtocolError, StreamableHTTPClientTransport, type Transport } from "@modelcontextprotocol/client";
 import { createMcpHandler, Server } from "@modelcontextprotocol/server";
 import { MCPClient, type CallAuditEntry } from "../src/core/client.js";
 import { MCPError } from "../src/core/types.js";
-import { FILES_EXT, type DownloadTarget, type UploadTarget } from "../src/core/filesExt.js";
+import { FILES_EXT, type DownloadTarget, type FilesEndpoint, type UploadTarget } from "../src/core/filesExt.js";
 import { carryUploadRequests } from "../src/core/uploadRequests.js";
 import { sha256Digest } from "../src/core/filesTransfer.js";
 import type { Operation, RequestInterceptor } from "../src/core/interceptors.js";
@@ -53,6 +53,9 @@ async function setup(
     interceptors?: RequestInterceptor[];
     era?: "modern" | "both";
     noFilesExt?: boolean;
+    endpoint?: FilesEndpoint;
+    stdio?: boolean;
+    fetch?: (inner: typeof fetch) => typeof fetch;
   } = {},
 ): Promise<Setup> {
   const sink = await MockUploadSink.start();
@@ -78,8 +81,13 @@ async function setup(
   const audit: CallAuditEntry[] = [];
   const ops: Operation[] = [];
   const record: RequestInterceptor = (op, next) => (ops.push({ ...op, args: op.args ? { ...op.args } : undefined }), next(op));
+  const transport = () => {
+    const t = server.transport() as Transport & { _fetch?: typeof fetch };
+    if (o.fetch) t._fetch = o.fetch(t._fetch!);
+    return o.stdio ? Object.assign(t, { stderr: null, pid: 1 }) : t;
+  };
   const client = new MCPClient({
-    servers: { s: { transport: server.transport, versions: ["2026-07-28"], maxRetries: 0 } },
+    servers: { s: { transport, versions: ["2026-07-28"], maxRetries: 0, ...(o.endpoint ? { experimental: { files: o.endpoint } } : {}) } },
     ...(o.files === undefined ? {} : { experimental: { files: o.files as never } }),
     interceptors: [record, ...(o.interceptors ?? [])],
     onCall: (e) => void audit.push(e),
@@ -289,9 +297,9 @@ describe("files extension: out-of-band upload round", () => {
       ["link-local", { url: "https://169.254.169.254/latest" }, { upload: true }, /private|loopback/],
       ["loopback without opt-in", { url: "http://127.0.0.1:9/u" }, { upload: true }, /only https|loopback/],
       ["userinfo", { url: "https://user:pw@files.example.com/u" }, { upload: true }, /userinfo/],
-      ["credentials include on an unlisted host", { url: "https://files.example.com/u", credentials: "include" }, { upload: true }, /credentialHosts/],
+      ["credentials include on an unlisted host", { url: "https://files.example.com/u", credentials: "include" }, { upload: true }, /own origin/],
       ["authorization header", { url: "https://files.example.com/u", headers: { Authorization: "Bearer x" } }, { upload: true }, /forbidden-header|refused/],
-      ["path target", { path: "/uploads", url: undefined }, { upload: true }, /path targets/],
+      ["path target without an address", { path: "/uploads", url: undefined }, { upload: true }, /mcpAddress/],
       ["unknown member", { url: "https://files.example.com/u", extra: 1 }, { upload: true }, /refused/],
       ["expired", { url: "https://files.example.com/u", expiresAt: "2000-01-01T00:00:00Z" }, { upload: true }, /expired/],
       ["host outside allowedHosts", { url: "https://evil.example.net/u" }, { upload: true, allowedHosts: ["*.example.com"] }, /refused/],
@@ -310,15 +318,61 @@ describe("files extension: out-of-band upload round", () => {
     }
   });
 
-  it("honours credentials include on an allowlisted host, and the host allowlist", async () => {
-    const seen: RequestInit[] = [];
-    const fetchSpy = async (_u: unknown, init?: RequestInit) => (seen.push(init!), new Response(null, { status: 200 }));
-    const target = (id: string): UploadTarget => ({ fileId: id, url: "https://files.example.com/u/1", credentials: "include" });
+  it("uploads to a path under the MCP address with the connection's credential, read for each transfer, and never leaks it", async () => {
+    let n = 0;
     const sink = await MockUploadSink.start();
     opened.push(sink);
-    const { client, server } = await setup({ files: { upload: true, fetch: fetchSpy, credentialHosts: ["files.example.com"] }, spec: { files: { sink, maxInlineBytes: 16, target } } });
-    await client.callTool("save", { file: text("x".repeat(50)) }).catch(() => {}); // mock cannot see the bytes: only the request matters
-    expect(seen[0]).toMatchObject({ credentials: "include", method: "PUT" });
+    const target = (id: string): UploadTarget => ({ fileId: id, path: `/u/files-1/${id}`, credentials: "include", headers: { "Content-Type": "text/plain" } });
+    const { client, received, audit, ops, server } = await setup({
+      files: { upload: true }, // no allowInsecureLocalhost: the address is the host's own choice
+      endpoint: { mcpAddress: `${sink.origin}/?tenant=7`, authorization: async () => `Bearer secret-${++n}` },
+      spec: { files: { sink, maxInlineBytes: 16, target } },
+    });
+    await client.callTool("save", { file: text("x".repeat(50)) });
+    expect(received[0]).toMatchObject({ via: "upload", size: 50 });
+    expect(sink.requests[0]!.headers.authorization).toBe("Bearer secret-1");
+    expect(JSON.stringify([audit, ops])).not.toContain("secret-1");
+    expect(server.fileRetries).toHaveLength(1);
+
+    sink.objects.set("/d/x", { bytes: new TextEncoder().encode("abc") });
+    await client.fetchDownload("s", { mimeType: "a/b", size: 3, path: "/d/x", credentials: "include" });
+    await client.fetchDownload("s", { mimeType: "a/b", size: 3, path: "/d/x", credentials: "omit" });
+    expect(sink.requests.slice(1).map((r) => r.headers.authorization)).toEqual(["Bearer secret-2", undefined]);
+  });
+
+  it("on stdio only url targets with omit are accepted, even if an address was configured", async () => {
+    const { client } = await setup({
+      files: { upload: true },
+      endpoint: { mcpAddress: "https://files.example.com/mcp", authorization: "Bearer t" },
+      stdio: true,
+    });
+    await expect(client.fetchDownload("s", { mimeType: "a/b", size: 3, path: "/x", credentials: "omit" })).rejects.toThrow(/stdio/);
+    await expect(client.fetchDownload("s", { mimeType: "a/b", size: 3, url: "https://files.example.com/x", credentials: "include" })).rejects.toThrow(/own origin/);
+  });
+
+  it("says that the outcome is unknown, and does not call again, when the answer after an upload is lost or -32602", async () => {
+    const after = async (fail: () => Promise<Response>) => {
+      let calls = 0;
+      const s = await setup({
+        files: loopback,
+        // The second tools/call is the retry that follows the upload.
+        fetch: (inner) => async (u, init) => (String(init?.body).includes('"tools/call"') && ++calls === 2 ? fail() : inner(u, init)),
+      });
+      const err = (await s.client.callTool("save", { file: text("x".repeat(50)) }).catch((e) => e)) as MCPError;
+      expect(s.sink.requests).toHaveLength(1);
+      expect(calls).toBe(2);
+      return err;
+    };
+    const rpc = (code: number, message: string) => async () => new Response(JSON.stringify({ jsonrpc: "2.0", id: 999, error: { code, message } }), { status: 502, headers: { "content-type": "application/json" } });
+    for (const err of [await after(() => Promise.reject(new TypeError("network"))), await after(rpc(-32000, "bad gateway"))]) {
+      expect(err).toBeInstanceOf(MCPError);
+      expect(err.message).toMatch(/outcome of the call is unknown/);
+      expect(err.data).toMatchObject({ files: "outcome-unknown" });
+    }
+    const spent = await setup({ files: loopback, spec: { tools: [{ name: "save", inputSchema: FILE_SCHEMA, handler: () => { throw new ProtocolError(-32602, "spent"); } }] } });
+    await expect(spent.client.callTool("save", { file: text("x".repeat(50)) })).rejects.toMatchObject({ code: -32602, message: expect.stringMatching(/outcome of the call is unknown/) });
+    const refused = await setup({ files: loopback, spec: { tools: [{ name: "save", inputSchema: FILE_SCHEMA, handler: () => { throw new ProtocolError(-32001, "no"); } }] } });
+    await expect(refused.client.callTool("save", { file: text("x".repeat(50)) })).rejects.toMatchObject({ code: -32001, message: expect.not.stringMatching(/unknown/) });
   });
 
   it("rejects an upload list that does not match the files sent", async () => {
@@ -538,8 +592,14 @@ describe("files extension: out-of-band upload round", () => {
     await client.connect();
     await client.callTool("save", { file: text("x".repeat(50)) });
     expect(devtools.events().filter((e) => e.type === "request" && e.method === "tools/call")).toHaveLength(2);
-    expect(JSON.stringify(devtools.events())).not.toContain("mcp-query.local");
+    const log = JSON.stringify(devtools.events());
+    expect(log).not.toContain("mcp-query.local");
     expect(sink.requests).toHaveLength(1);
+    // The log keeps the shape, not the secrets: no target URL, no requestState, no inline bytes.
+    expect(log).not.toContain("/u/files-1");
+    expect(log).not.toContain('"requestState":"files-1"');
+    await client.callTool("save", { file: text("inline") });
+    expect(JSON.stringify(devtools.events())).not.toContain(btoa("inline"));
   });
 });
 

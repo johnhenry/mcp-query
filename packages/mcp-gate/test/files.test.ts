@@ -7,7 +7,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { InMemoryTransport, Server } from "@modelcontextprotocol/server";
 import { MCPClient, type CallAuditEntry, type Operation } from "@johnhenry/mcp-query";
 import { MockMCPServer, MockUploadSink } from "@johnhenry/mcp-query/testing";
-import { createGateClient, filesGuard, hostAllowed, validateGateConfig, type GateFilesPolicy } from "../src/index.browser.js";
+import { createGateClient, filesGuard, resolveHttpUpstream, hostAllowed, validateGateConfig, type GateFilesPolicy } from "../src/index.browser.js";
 import { createGate, validateGateConfig as validate, type GateConfig } from "../src/index.js";
 
 const FILES = "io.modelcontextprotocol/files";
@@ -273,6 +273,46 @@ describe("gate: download URLs in results", () => {
     expect(res.message).toMatch(/evil\.example\.net/);
     expect(res.message).not.toMatch(/sig=Q/);
     expect(audit.at(-1)).toMatchObject({ outcome: "denied", files: { action: "refused", hosts: ["evil.example.net"] } });
+  });
+
+  it("counts a path target as the upstream's own host, and never lets a target without a host through a wildcard", async () => {
+    const path = { mimeType: "a/b", size: 1, path: "/d", credentials: "omit" };
+    const result = { content: [], _meta: { [FILES]: { downloads: [path] } } };
+    const op = { kind: "call", peer: "up", target: "t", state: {} } as unknown as Operation;
+    const judged = async (policy: GateFilesPolicy, host?: string) => (await filesGuard(policy, () => host)(op, async () => result)) as { _meta?: unknown };
+    expect(await judged({ allowDownloadHosts: ["Files.example.com"] }, "files.example.com")).toBe(result);
+    expect((await judged({ allowDownloadHosts: ["other.example.com"] }, "files.example.com"))._meta).toBeUndefined();
+    expect((await judged({ allowDownloadHosts: ["*"] }))._meta).toBeUndefined();
+  });
+
+  it("an { url } upstream knows its address and sends its own credential to a path target", async () => {
+    const sink = await MockUploadSink.start();
+    closers.push(() => sink.close());
+    sink.objects.set("/mcp/d", { bytes: new TextEncoder().encode("a") });
+    const target = { mimeType: "a/b", size: 1, path: "/d", credentials: "include" } as const;
+    const fetchWith = async (up: object) => {
+      const client = new MCPClient({ servers: { up: { ...resolveHttpUpstream({ url: sink.url("/mcp"), ...up } as never), lazy: true } }, experimental: { files: true }, interceptors: [filesGuard({ allowDownloadHosts: ["127.0.0.1"] })] });
+      closers.push(() => client.close());
+      await client.connect();
+      return client.fetchDownload("up", target);
+    };
+    await fetchWith({ getToken: () => "T1", headers: { authorization: "Bearer fixed" } });
+    await fetchWith({ headers: { authorization: "Bearer fixed" } });
+    expect(sink.requests.map((r) => r.headers.authorization)).toEqual(["Bearer T1", "Bearer fixed"]);
+    await expect(fetchWith({})).rejects.toThrow(/authorization is not set/);
+  });
+
+  it("does not hand a consumer targets only the gate could fetch", async () => {
+    const downloads = [dl("files.example.com"), { mimeType: "a/b", size: 1, path: "/d", credentials: "omit" }, { ...dl("files.example.com"), credentials: "include" }];
+    const mock = new MockMCPServer({ tools: [{ name: "export", handler: () => ({ content: [], _meta: { [FILES]: { downloads } } }) }] }, { era: "modern" });
+    const gate = await createGate({ upstreams: { up: { transport: mock.transport, versions: ["2026-07-28"] } }, audit: () => {} });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const consumer = new MCPClient({ servers: { gate: { transport: () => a } } });
+    closers.push(() => consumer.close(), () => gate.close(), () => mock.close());
+    await gate.server.connect(b);
+    await consumer.connect();
+    const res = (await consumer.callTool("up.export", {}, { server: "gate" })) as { _meta: Record<string, { downloads: unknown[] }> };
+    expect(res._meta[FILES]!.downloads).toEqual([downloads[0]]);
   });
 
   it("judges fetchDownload by host too", async () => {

@@ -13,7 +13,6 @@ import {
   isLoopbackHost,
   isNonGlobalAddress,
   isUploadRequest,
-  isUploadRequiredResult,
   resolveFilesOptions,
 } from "../src/core/filesExt.js";
 import { buildMultipart, prepareFileArgs, serverFilesCaps, sha256Digest, vetTarget, wireArgs } from "../src/core/filesTransfer.js";
@@ -56,8 +55,9 @@ describe("files: schema and accept", () => {
     expect(serverFilesCaps(undefined).advertised).toBe(false);
     expect(serverFilesCaps({ upload: {}, maxInlineBytes: 9 })).toEqual({ advertised: true, upload: true, maxInlineBytes: 9 });
     expect(serverFilesCaps({})).toEqual({ advertised: true, upload: false, maxInlineBytes: 0 });
+    expect(serverFilesCaps({ upload: {}, revision: "2" })).toEqual({ advertised: false, upload: false, maxInlineBytes: 0 }); // a revision we do not know
   });
-  it("recognises an upload request by _meta uploads on input_required, and keeps the old export name as an alias", () => {
+  it("recognises an upload request by _meta uploads on input_required", () => {
     const up = (uploads: unknown, resultType = "input_required") => ({ resultType, requestState: "s", _meta: { [FILES_EXT]: { uploads } } });
     expect(isUploadRequest(up([{ fileId: "a" }]))).toBe(true);
     expect(isUploadRequest(up("malformed"))).toBe(true); // refused by the client, not mistaken for an ordinary round
@@ -68,7 +68,6 @@ describe("files: schema and accept", () => {
     expect(isUploadRequest(null)).toBe(false);
     // The shape the draft dropped on 2026-12-14 is no longer recognised.
     expect(isUploadRequest({ resultType: "upload_required", uploads: [], requestState: "s" })).toBe(false);
-    expect(isUploadRequiredResult).toBe(isUploadRequest);
   });
 });
 
@@ -109,7 +108,7 @@ describe("files: checkTarget", () => {
     bad({ ...ok, extra: 1 }, "unknown-member");
     bad({ fileId: "a", credentials: "omit" }, "needs-exactly-one-of-url-and-path");
     bad({ ...ok, path: "/x" }, "needs-exactly-one-of-url-and-path");
-    bad({ fileId: "a", path: "/x", credentials: "omit" }, "path-target-unsupported");
+    bad({ fileId: "a", path: "/x", credentials: "omit" }, "no-mcp-address");
     bad({ ...ok, url: 3 }, "url-not-a-string");
     bad({ ...ok, credentials: "yes" }, "bad-credentials");
     bad({ url: ok.url, credentials: "omit" }, "missing-fileId");
@@ -128,8 +127,16 @@ describe("files: checkTarget", () => {
     bad({ ...ok, headers: { Authorization: "x" } }, "forbidden-header");
     bad({ ...ok, headers: { cookie: "x" } }, "forbidden-header");
     bad({ ...ok, headers: { "Sec-Fetch-Mode": "x" } }, "forbidden-header");
-    bad({ ...ok, credentials: "include", headers: { "X-Forwarded-For": "1" } }, "proxy-steering-header", { credentialHosts: ["files.example.com"] });
-    bad({ ...ok, credentials: "include" }, "credentials-host-not-allowed");
+    bad({ ...ok, credentials: "include", headers: { "X-Forwarded-For": "1" } }, "proxy-steering-header", { endpoint: { mcpAddress: "https://files.example.com/mcp", authorization: "Bearer t" } });
+    bad({ ...ok, credentials: "include" }, "credentials-origin");
+    bad({ ...ok, headers: { A: "\u0001" } }, "bad-header");
+    bad({ ...ok, headers: { A: "\u20ac" } }, "bad-header");
+    bad({ ...ok, method: "POST", form: { fields: [], fileField: "f", extra: 1 } }, "unknown-member");
+    bad({ ...ok, method: "POST", form: { fields: [{ name: "a", value: "v", extra: 1 }], fileField: "f" } }, "unknown-member");
+    const d = { mimeType: "a/b", size: 1, url: ok.url, credentials: "omit" };
+    bad({ ...d, digest: { algorithm: "sha-256", value: "x", extra: 1 } }, "unknown-member", {}, "download");
+    bad({ ...d, digest: { algorithm: "md5", value: "x" } }, "bad-digest", {}, "download");
+    bad({ ...d, name: 1 }, "bad-download-metadata", {}, "download");
     bad({ ...ok, expiresAt: "2026-11-27T00:00:00" }, "bad-expiresAt");
     bad({ ...ok, expiresAt: "2026-11-26T00:00:00Z" }, "expired");
     bad({ ...ok, form: { fields: [], fileField: "f" } }, "form-needs-post");
@@ -140,11 +147,44 @@ describe("files: checkTarget", () => {
     bad({ ...ok, method: "POST", form: "x" }, "bad-form");
     bad({ mimeType: "a/b", size: -1, url: ok.url, credentials: "omit" }, "bad-download-metadata", {}, "download");
   });
-  it("allows loopback http only with the explicit option, and credentials include only on listed hosts", () => {
+  it("allows loopback http only with the explicit option", () => {
     const lo = { fileId: "a", url: "http://127.0.0.1:9/u", credentials: "omit" };
     expect(checkTarget(lo, "upload", { ...opts, allowInsecureLocalhost: true }).url.port).toBe("9");
     expect(checkTarget({ ...ok, url: "https://10.0.0.1/" }, "upload", { ...opts, allowPrivateAddresses: true }).url.hostname).toBe("10.0.0.1");
-    expect(checkTarget({ ...ok, credentials: "include" }, "upload", { ...opts, credentialHosts: ["*.example.com"] }).credentials).toBe("include");
+  });
+
+  const at = (mcpAddress: string, more: Record<string, unknown> = {}) => ({ endpoint: { mcpAddress, authorization: "Bearer t", ...more } });
+  const path = (p: string, mcpAddress: string, more: Record<string, unknown> = {}) => checkTarget({ fileId: "a", path: p, credentials: "omit", ...more }, "upload", { ...opts, ...at(mcpAddress) }).url.href;
+
+  it("resolves a path under the MCP address: no doubled slash, before the query, without its fragment or userinfo", () => {
+    expect(path("/uploads", "https://gateway.example.com/mcp/abc")).toBe("https://gateway.example.com/mcp/abc/uploads");
+    expect(path("/uploads/a.b_c~-1", "https://gateway.example.com/mcp/?tenant=7#x")).toBe("https://gateway.example.com/mcp/uploads/a.b_c~-1?tenant=7");
+    expect(path("/u", "https://gateway.example.com")).toBe("https://gateway.example.com/u");
+    expect(path("/u", "https://me:pw@gateway.example.com/mcp")).toBe("https://gateway.example.com/mcp/u");
+    // The host chose this address, so it may be private; http only on loopback.
+    expect(path("/u", "https://10.0.0.5/mcp")).toBe("https://10.0.0.5/mcp/u");
+    expect(path("/u", "http://127.0.0.1:8080/mcp")).toBe("http://127.0.0.1:8080/mcp/u");
+  });
+
+  it("refuses a path outside the draft's grammar, over http off loopback, or with a steering header", () => {
+    const p = (v: unknown, more: Record<string, unknown> = {}) => ({ fileId: "a", path: v, credentials: "omit", ...more });
+    for (const v of ["u", "", "/", "//u", "/u/", "/../u", "/a/./b", "/a/..", "/a?b", "/a#b", "/a%2e%2e/b", "/a\\b", "/\u00e4", 3]) bad(p(v), "bad-path", at("https://x.example.com/mcp"));
+    bad(p("/u"), "insecure-scheme", at("http://x.example.com/mcp"));
+    bad(p("/u", { headers: { "X-Original-URL": "/admin" } }), "proxy-steering-header", at("https://x.example.com/mcp"));
+    bad(p("/u"), "host-not-allowed", { ...at("https://x.example.com/mcp"), allowedHosts: ["files.example.com"] });
+    bad(p("/u"), "bad-mcp-address", at("not a url"));
+  });
+
+  it("honours include only on a path or on the canonical URI's origin, and only with a credential to send", () => {
+    const inc = { ...ok, credentials: "include" };
+    const url = new URL(ok.url);
+    expect(checkTarget(inc, "upload", { ...opts, ...at(`${url.origin}/mcp`) }).credentials).toBe("include");
+    expect(checkTarget(inc, "upload", { ...opts, ...at("https://gateway.example.com/mcp", { canonicalUri: url.origin }) }).credentials).toBe("include");
+    bad(inc, "credentials-origin", at(`${url.origin}/mcp`, { canonicalUri: "https://other.example.com" }));
+    bad(inc, "credentials-origin", at(`https://${url.hostname}:8443/mcp`)); // another port is another origin
+    bad(inc, "credentials-origin", at(`https://sub.${url.hostname}/mcp`));
+    bad(inc, "no-credential", at(`${url.origin}/mcp`, { authorization: undefined }));
+    bad({ fileId: "a", path: "/u", credentials: "include" }, "no-credential", at("https://x.example.com/mcp", { authorization: undefined }));
   });
   it("vetTarget refuses a name that resolves to a private address when resolveHost is given", async () => {
     await expect(vetTarget(ok, "upload", { now: () => NOW, resolveHost: async () => ["10.0.0.9"] })).rejects.toThrow(/resolves to/);
@@ -197,6 +237,16 @@ describe("files: preparing arguments", () => {
     const q = (await prepareFileArgs(schema, { f: { data: new ArrayBuffer(2) }, g: { data: new Blob(["z"], { type: "text/plain" }) } }, { ...caps, maxInlineBytes: 0 }, { upload: true }))!;
     expect(q.files.every((x) => x.inlineData === undefined)).toBe(true);
     expect(q.files[1]!.input.mimeType).toBe("text/plain");
+  });
+  it("keeps file ids unique, sends no data for an empty file, and reads data: null as absent", async () => {
+    const wire = (id: string, more: Record<string, unknown> = {}) => ({ id, mimeType: "a/b", size: 3, ...more });
+    const p = (await prepareFileArgs(schema, { f: new Blob(["abc"]), g: wire("file-1", { data: btoa("abc") }) }, caps, { upload: true }))!;
+    expect(new Set(p.files.map((x) => x.input.id)).size).toBe(2);
+    await expect(prepareFileArgs(schema, { f: wire("x"), g: wire("x") }, caps, { upload: true })).rejects.toThrow(/unique/);
+    await expect(prepareFileArgs(schema, { f: wire("x".repeat(129)) }, caps, { upload: true })).rejects.toThrow(/128/);
+    const q = (await prepareFileArgs(schema, { f: wire("e", { size: 0, data: "" }), g: wire("n", { data: null }) }, caps, { upload: true }))!;
+    expect(wireArgs(q.args, q)).toEqual({ f: { id: "e", mimeType: "a/b", size: 0 }, g: { id: "n", mimeType: "a/b", size: 3 } });
+    expect(q.needsUpload).toBe(true);
   });
   it("errors clearly on a non-file value, an unadvertised extension, and a server that cannot take uploads", async () => {
     await expect(prepareFileArgs(schema, { f: 3 }, caps, {})).rejects.toThrow(/Blob, a File/);
