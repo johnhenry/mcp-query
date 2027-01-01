@@ -72,6 +72,17 @@ export type Next = (op: Operation) => Promise<unknown>;
 /** `(op, next) => next(op)` — wrap, mutate, short-circuit, or observe. */
 export type RequestInterceptor = (op: Operation, next: Next) => Promise<unknown>;
 
+/**
+ * @internal For @johnhenry/mcp-gate; may change in any release. Rewrites what an upstream answered, after the SDK has checked
+ * it and before it reaches the cache, a hook or a task handle. It is no operation: no interceptor, no audit entry. Both
+ * functions return a new object instead of changing the one they get.
+ */
+export interface AnswerFilter {
+  /** `op`: what was asked; for a task snapshot, polled or pushed, `kind` is `"task"` and `target` the task id. */
+  answer(value: unknown, op: Pick<Operation, "kind" | "target">): unknown;
+  error(err: unknown): unknown;
+}
+
 /** Run `op` through the chain, with `exec` as the innermost (the actual operation). */
 export function runInterceptors(
   interceptors: readonly RequestInterceptor[],

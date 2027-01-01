@@ -3,7 +3,7 @@
 // upstream answered with, before either reaches the agent. This is
 // the one piece the gate adds beyond mcp-query's stock interceptors.
 
-import { isInputRequiredResult, isTaskShaped, type RequestInterceptor } from "@johnhenry/mcp-query";
+import { isInputRequiredResult, isTaskShaped, type AnswerFilter, type Operation, type RequestInterceptor } from "@johnhenry/mcp-query";
 import { eventOf } from "./config.js";
 
 export interface RedactRule {
@@ -61,7 +61,7 @@ const MAX_CAUSE_DEPTH = 4;
 
 /**
  * What a failed operation rejected with, with the rules applied to the text a consumer can read: `message`, `data`,
- * `stack` (it repeats the message) and `cause`. An Error stays the same class with the same `code`, `name` and other
+ * `stack` (it repeats the message), `uri` and `cause`. An Error stays the same class with the same `code`, `name` and other
  * fields, so `instanceof` checks, the circuit breaker and the wire error code are unaffected. When no rule matches,
  * the original error is returned as it is.
  */
@@ -73,7 +73,7 @@ function redactError(e: unknown, rules: Compiled[], depth = 0): unknown {
     return seen.changed ? scrubbed : e;
   }
   const fields: Record<string, unknown> = {};
-  for (const k of ["message", "stack", "data"] as const) {
+  for (const k of ["message", "stack", "data", "uri"] as const) {
     const v = (e as unknown as Record<string, unknown>)[k];
     if (v !== undefined) fields[k] = redactDeep(v, rules, seen);
   }
@@ -137,14 +137,25 @@ export function redactValue<T = unknown>(rules: RedactRule[], value: T, options?
   return redactDeep(value, compile(rules, options)) as T;
 }
 
-/** The parts of a task snapshot a consumer reads as content. */
-const TASK_CONTENT_FIELDS = ["result", "inputRequests", "error", "statusMessage"] as const;
+const TASK_WORDS = new Set<unknown>(["working", "input_required", "completed", "failed", "cancelled", "task", "complete"]);
+/** ISO 8601 with at most microseconds: a longer run of digits could be anything. */
+const TIMESTAMP = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):[0-5]\d:([0-5]\d|60)(\.\d{1,6})?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$/;
+const isTimestamp = (v: unknown) => typeof v === "string" && TIMESTAMP.test(v);
 
-function redactTask(result: unknown, rules: Compiled[]): unknown {
-  if (!result || typeof result !== "object" || Array.isArray(result)) return result;
-  const out: Record<string, unknown> = { ...(result as Record<string, unknown>) };
-  for (const k of TASK_CONTENT_FIELDS) if (out[k] !== undefined) out[k] = redactDeep(out[k], rules);
-  return out;
+/** What routes a task snapshot or an `input_required` round, as long as it is what it should be. Everything else is content. */
+const ROUTES: Record<string, (v: unknown, round: boolean) => boolean> = {
+  taskId: (v) => typeof v === "string",
+  // Opaque upstream state, echoed byte for byte on the retry of a round.
+  requestState: (v, round) => round && typeof v === "string",
+  status: (v) => TASK_WORDS.has(v),
+  resultType: (v) => TASK_WORDS.has(v),
+  createdAt: isTimestamp,
+  lastUpdatedAt: isTimestamp,
+};
+
+function redactRouted(result: unknown, round: boolean, rules: Compiled[]): unknown {
+  if (!result || typeof result !== "object" || Array.isArray(result)) return redactDeep(result, rules);
+  return Object.fromEntries(Object.entries(result).map(([k, v]) => [k, Object.hasOwn(ROUTES, k) && ROUTES[k]!(v, round) ? v : redactDeep(v, rules)]));
 }
 
 /** What routes an event or a subscription and is echoed back byte for byte (cursor, ids), is matched against the policy (names), or is a schema. */
@@ -166,33 +177,57 @@ function redactEvents(result: unknown, list: boolean, rules: Compiled[]): unknow
   return { ...(redactExcept(envelope, EVENT_ENVELOPE_ROUTING, rules) as object), ...(events === undefined ? {} : { events: Array.isArray(events) ? each(events) : redactDeep(events, rules) }) };
 }
 
-export function redact(rules: RedactRule[], options?: RedactOptions): RequestInterceptor {
+/** What a result becomes under the rules; `op` is the operation that returned it. */
+function redactAnswer(result: unknown, op: Pick<Operation, "kind" | "target" | "method" | "args">, rules: Compiled[]): unknown {
+  // Catalog views are not content (a pattern must not rewrite a tool name the router resolves).
+  if (op.kind === "list") return result;
+  // Skills are never redacted (owner decision, #82): a skill file's manifest digest covers its exact
+  // bytes, so a rewrite would break verification for everyone downstream. Policy may allow, deny or
+  // hold a whole skill for approval; it never edits one. (A skill file read as a plain resource is the same file.)
+  if (op.kind === "skill" || (op.kind === "read" && op.target.startsWith("skill://"))) return result;
+  const event = eventOf(op);
+  if (event) return redactEvents(result, event.list, rules);
+  // A tasks-extension result, the handle a task-augmented `tools/call` returns, or an MRTR `input_required` round:
+  // everything but what routes it. That a result looks like one says nothing about what else is in it.
+  const round = op.kind !== "task" && isInputRequiredResult(result);
+  if (op.kind === "task" || round || isTaskShaped(result)) return redactRouted(result, round, rules);
+  return redactDeep(result, rules);
+}
+
+/** `callToolTask`'s handle: its functions give out what the client keeps, and its `taskId` routes. No JSON answer has functions. */
+const isTaskHandle = (v: unknown) => typeof (v as { result?: unknown } | null)?.result === "function";
+
+/**
+ * The rules in both places the gate's client needs them: `filter`, for what the client caches and hands out past the chain,
+ * and `interceptor`, for everything else. What `filter` has redacted the interceptor leaves alone: a replacement can match again.
+ */
+export function redactor(rules: RedactRule[], options?: RedactOptions): { interceptor: RequestInterceptor; filter: AnswerFilter } {
   const compiled = compile(rules, options);
-  return async (op, next) => {
+  const done = new WeakSet<object>();
+  const once = (value: unknown, apply: () => unknown): unknown => {
+    if (value !== null && typeof value === "object" && done.has(value)) return value;
+    const out = apply();
+    if (out !== value && out !== null && typeof out === "object") done.add(out);
+    return out;
+  };
+  const filter: AnswerFilter = {
+    answer: (value, op) => once(value, () => redactAnswer(value, op, compiled)),
+    // An upstream can put anything in the message (and `data`) of a JSON-RPC error: it is content too (#140).
+    error: (err) => once(err, () => redactError(err, compiled)),
+  };
+  const interceptor: RequestInterceptor = async (op, next) => {
     let result: unknown;
     try {
       result = await next(op);
     } catch (e) {
-      // An upstream can put anything in the message (and `data`) of a JSON-RPC error: it is content too (#140).
-      throw redactError(e, compiled);
+      throw filter.error(e);
     }
-    // Catalog views are not content (a pattern must not rewrite a tool name the router resolves).
-    if (op.kind === "list") return result;
-    // Skills are never redacted (owner decision, #82): a skill file's manifest digest covers its exact
-    // bytes, so a rewrite would break verification for everyone downstream. Policy may allow, deny or
-    // hold a whole skill for approval; it never edits one. (A skill file read as a plain resource is the same file.)
-    if (op.kind === "skill" || (op.kind === "read" && op.target.startsWith("skill://"))) return result;
-    const event = eventOf(op);
-    if (event) return redactEvents(result, event.list, compiled);
-    // A tasks-extension result: scrub only what the consumer is shown (the inlined `result` of a completed
-    // task, `inputRequests` of one waiting for input, the error and status text); never the ids and counters
-    // that route it. The same goes for the handle a task-augmented `tools/call` returns.
-    if (op.kind === "task" || isTaskShaped(result)) return redactTask(result, compiled);
-    // An MRTR `input_required` round: redact what the consumer will be shown (`inputRequests`)
-    // but never `requestState` -- it is opaque upstream state echoed byte-for-byte on retry.
-    if (isInputRequiredResult(result)) {
-      return result.inputRequests ? { ...result, inputRequests: redactDeep(result.inputRequests, compiled) } : result;
-    }
-    return redactDeep(result, compiled);
+    return op.kind === "call" && isTaskHandle(result) ? result : filter.answer(result, op);
   };
+  return { interceptor, filter };
+}
+
+/** The rules as an interceptor for a client of your own. What runs past the chain (cache, hooks, task polls) it does not see. */
+export function redact(rules: RedactRule[], options?: RedactOptions): RequestInterceptor {
+  return redactor(rules, options).interceptor;
 }

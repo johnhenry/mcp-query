@@ -148,6 +148,8 @@ export interface ConnectionDeps {
   onCatalogFetched?: (server: string, kind: "tools" | "resources" | "resourceTemplates" | "prompts") => void | Promise<void>;
   /** The server sent `notifications/events/list_changed` (Events extension): its cached event-type listing is stale. */
   onEventsListChanged?: (server: string) => void;
+  /** What of a pushed task snapshot is cached (`MCPClientConfig.answerFilter`). */
+  filterTask?: <T extends { taskId: string }>(task: T) => T;
   /** Server-emitted log messages (notifications/message). */
   onLog?: (server: string, entry: { level: string; logger?: string; data: unknown }) => void;
   /** Every JSON-RPC message in/out (for the devtools message log). */
@@ -582,7 +584,8 @@ export class ServerConnection {
     // Tasks extension (SEP-2663): unsolicited task snapshots. Custom method —
     // registered with an explicit schema; params ARE a DetailedTask.
     this.client.setNotificationHandler("notifications/tasks", { params: TaskNotificationParamsSchema }, (params) => {
-      this.cache.write({ kind: "task", server: this.name, taskId: params.taskId }, this.deps.carryUploadRequests ? withoutUploadRequest(params) : params, {
+      const task = this.deps.carryUploadRequests ? withoutUploadRequest(params) : params;
+      this.cache.write({ kind: "task", server: this.name, taskId: params.taskId }, this.deps.filterTask?.(task) ?? task, {
         tags: [serverTag(this.name)],
       });
     });

@@ -203,7 +203,9 @@ skill URI or a file), `task` (`tasks/get|update|cancel`; `target` = the tool tha
   `prompt`/`skill` it goes through approval.
 - **Redaction.** `redact` rules scrub `prompts/get` results, and the content of a task (see [Tasks](#tasks)).
   They never touch a **skill** (see [Skills](#skills): a digest covers the bytes) and not catalog views
-  (a pattern must not rewrite a tool name the router resolves).
+  (a pattern must not rewrite a tool name the router resolves). In library mode they apply before `gate.client` caches an
+  answer or an error, so `gate.client.cache`, the React hooks and task handles hold redacted text only. The functions you pass
+  as `providesTags` and `invalidates` get the redacted result. Progress messages (`onProgress`) are not redacted.
 - **Rate-limit / circuit-breaker.** Apply to every kind that reaches the upstream; skip `list`
   (a local view).
 
@@ -468,8 +470,9 @@ up to `taskResolveMs`) and the consumer receives the final result.
   started the task and `method` = the task method. A declarative policy applies the tool's `deny`/`allow`
   rules (a denied tool cannot be polled) but does not ask for approval again at each poll; a function policy
   sees everything.
-- **Redaction** applies to what the consumer reads: the inlined `result` of a `completed` task, the
-  `inputRequests` of an `input_required` one, `error` and `statusMessage`. Ids, status and timestamps are never rewritten.
+- **Redaction** applies to everything an upstream wrote except what routes the task: id, status and timestamps are never
+  rewritten. Snapshots that `gate.client` polls or an upstream pushes to it are redacted too, without a policy check or
+  an audit entry for each.
 - **Input requests inside a task** follow the same rules as forwarded MRTR rounds: a URL-mode elicitation is
   judged against `urlElicitation` (fails closed), and the consumer's `tasks/update` answers go through
   `answerPolicy` and `redact` before they reach the upstream (`AnswerInfo.surface` is `"task"`).
@@ -557,7 +560,8 @@ rateLimit: { eventsPerMinute: 20 },
   Other arguments make another subscription with an allowance of its own, so this is no quota for a consumer that means harm: it can
   have up to 1000 allowances for each upstream within a minute, after which its further subscriptions share one. With 10,000 in the
   whole gate, new subscriptions of an upstream share one. Whoever has an allowance keeps it. Consumers without a tenant and principal
-  count as one. To keep a consumer out altogether, use the policy or a limit in front of the gate.
+  count as one. Without `inboundAuth` a consumer can claim any partition, so one caller can use up the
+  shared allowances. To keep a consumer out altogether, use the policy or a limit in front of the gate.
   The concurrency cap and the circuit breaker apply as to any call.
 - **Webhooks of a consumer** are delivered by the upstream directly to the callback URL: the gate decides on the subscription, but
   never sees those events, so it cannot redact or count them. Pass `events/subscribe` through only if that is acceptable.
@@ -757,8 +761,8 @@ zero Node-only imports in its graph (a test bundles it for a browser platform an
   a WebSocket bridge) or an `{ url }` Streamable HTTP spec; a stdio `{ command }` spec throws.
   Returns `{ client, approvals, addUpstream, removeUpstream, updateUpstream, close }`.
 - `compilePolicy`, `policyListFilter`, `policyListAnnotator`, `validateGateConfig`.
-- `redact(rules)` (the interceptor) and `redactValue(rules, value)` (redact any string, array
-  or object directly, for example before saving a recorded session).
+- `redact(rules)` (the interceptor; on a client of your own it covers what a call returns, not that client's cache) and
+  `redactValue(rules, value)` (redact any string, array or object directly, for example before saving a recorded session).
 - `resolveHttpUpstream`, `CircuitOpenError`, and the config types.
 
 The pieces are also importable on their own, loading nothing else:

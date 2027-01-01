@@ -213,6 +213,10 @@ Not wrapped (they still bypass the chain): `complete`, `ping`, `setLogLevel`, re
 subscribe/unsubscribe, task polling/cancel (`getTask`, `listTasks`, `getTaskResult`, `cancelTask`),
 and `notifyRootsChanged`.
 
+An interceptor changes what a call returns, not what the client keeps: the cache, and with it `useResource`, `useToolResult`
+and `useTask`, holds the server's answer. The client of `@johnhenry/mcp-gate` is different: its `redact` rules apply before an
+answer is cached, to polled and pushed tasks and to `complete` too.
+
 ```ts
 import { authorize, listFilter } from "@johnhenry/mcp-query/server";
 

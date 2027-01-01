@@ -241,7 +241,8 @@ export function hostMatches(host: string, globs: readonly string[] | undefined):
   return globs.some((g) => new RegExp("^" + g.toLowerCase().split("*").map(escapeRe).join(".*") + "$").test(h));
 }
 
-const stripBrackets = (h: string) => h.toLowerCase().replace(/^\[|\]$/g, "");
+/** A host without the brackets of an IPv6 literal and without the final dot of a fully qualified name. */
+const stripBrackets = (h: string) => h.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
 
 /** Hosts only this machine can reach (loopback addresses and `localhost` names). */
 export function isLoopbackHost(host: string): boolean {
@@ -255,6 +256,24 @@ function ipv4Octets(h: string): number[] | undefined {
   if (!m) return undefined;
   const o = m.slice(1).map(Number);
   return o.every((n) => n <= 255) ? o : undefined;
+}
+
+/** The eight groups of an IPv6 address (a zone is ignored, the last 32 bits may be dotted); undefined when it is none. */
+function ipv6Groups(h: string): number[] | undefined {
+  let text = h.split("%")[0]!;
+  const dotted = text.slice(text.lastIndexOf(":") + 1);
+  if (dotted.includes(".")) {
+    const o = ipv4Octets(dotted) as [number, number, number, number] | undefined;
+    if (!o) return undefined;
+    text = `${text.slice(0, -dotted.length)}${((o[0] << 8) | o[1]).toString(16)}:${((o[2] << 8) | o[3]).toString(16)}`;
+  }
+  const halves = text.split("::");
+  if (halves.length > 2) return undefined;
+  const [head, tail] = halves.map((p) => (p === "" ? [] : p.split(":"))) as [string[], string[] | undefined];
+  const gap = 8 - head.length - (tail?.length ?? 0);
+  if (tail ? gap < 1 : gap !== 0) return undefined;
+  const all = [...head, ...Array<string>(tail ? gap : 0).fill("0"), ...(tail ?? [])];
+  return all.every((x) => /^[0-9a-f]{1,4}$/.test(x)) ? all.map((x) => parseInt(x, 16)) : undefined;
 }
 
 /** True for an IPv4 or IPv6 literal that is not globally reachable (RFC 6890 special-purpose ranges, loopback, link-local, ULA, multicast). */
@@ -275,18 +294,25 @@ export function isNonGlobalAddress(host: string): boolean {
     );
   }
   if (!h.includes(":")) return false;
-  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(h);
-  if (mapped) return isNonGlobalAddress(mapped[1]!);
-  // ::ffff:7f00:1 style (hex-pair IPv4-mapped, as `new URL` normalises dotted forms)
-  const hexMapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(h);
-  if (hexMapped) {
-    const hi = parseInt(hexMapped[1]!, 16);
-    const lo = parseInt(hexMapped[2]!, 16);
-    return isNonGlobalAddress(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`);
-  }
-  if (h === "::" || h === "::1") return true;
-  const first = parseInt(h.split(":")[0] || "0", 16);
-  return (first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80 || (first & 0xff00) === 0xff00 || h.startsWith("2001:db8:") || h === "2001:db8::";
+  const g = ipv6Groups(h);
+  if (!g) return true; // not an address anyone can reach
+  const [g0, g1, g2] = g as [number, number, number];
+  const v4At = (i: number) => isNonGlobalAddress(`${g[i]! >> 8}.${g[i]! & 255}.${g[i + 1]! >> 8}.${g[i + 1]! & 255}`);
+  const zero = (from: number, to: number) => g.slice(from, to).every((x) => x === 0);
+  // An IPv4 address inside: mapped, translated (SIIT), NAT64 and 6to4 reach what that address reaches.
+  if ((zero(0, 5) && g[5] === 0xffff) || (zero(0, 4) && g[4] === 0xffff && g[5] === 0) || (g0 === 0x64 && g1 === 0xff9b && zero(2, 6))) return v4At(6);
+  if (g0 === 0x2002) return v4At(1);
+  return (
+    zero(0, 6) || // ::, ::1 and the retired IPv4-compatible ::a.b.c.d
+    (g0 === 0x64 && g1 === 0xff9b && g2 === 1) || // local-use NAT64
+    (g0 === 0x100 && zero(1, 4)) || // discard-only
+    (g0 === 0x2001 && (g1 === 0 || g1 === 0xdb8 || (g1 === 2 && g2 === 0))) || // Teredo, documentation, benchmarking
+    (g0 === 0x3fff && g1 < 0x1000) || // documentation
+    g0 === 0x5f00 || // segment routing
+    (g0 & 0xfe00) === 0xfc00 || // unique local
+    (g0 & 0xff80) === 0xfe80 || // link-local, and the retired site-local fec0::/10
+    (g0 & 0xff00) === 0xff00 // multicast
+  );
 }
 
 // ── targets ───────────────────────────────────────────────────────────────
