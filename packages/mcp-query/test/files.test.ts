@@ -364,7 +364,7 @@ describe("files extension: out-of-band upload round", () => {
       return err;
     };
     const rpc = (code: number, message: string) => async () => new Response(JSON.stringify({ jsonrpc: "2.0", id: 999, error: { code, message } }), { status: 502, headers: { "content-type": "application/json" } });
-    for (const err of [await after(() => Promise.reject(new TypeError("network"))), await after(rpc(-32000, "bad gateway"))]) {
+    for (const err of [await after(() => Promise.reject(new TypeError("network"))), await after(rpc(-32000, "bad gateway")), await after(async () => new Response("<html>login</html>", { status: 200, headers: { "content-type": "text/html" } }))]) {
       expect(err).toBeInstanceOf(MCPError);
       expect(err.message).toMatch(/outcome of the call is unknown/);
       expect(err.data).toMatchObject({ files: "outcome-unknown" });

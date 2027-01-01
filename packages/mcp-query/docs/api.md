@@ -650,6 +650,7 @@ rollback();
 ```ts
 import { persistCache } from "@johnhenry/mcp-query";
 
+// Tool results with download targets (files extension) are not saved: their URLs are secrets.
 const stop = persistCache(client.cache, window.localStorage, { key: "myapp", debounce: 250 });
 // or manually: const snap = client.cache.dehydrate(); newCache.hydrate(snap);
 ```

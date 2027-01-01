@@ -921,7 +921,7 @@ export class MCPClient {
     const sdkCode = (e.data as { sdkCode?: unknown } | undefined)?.sdkCode;
     const answered =
       err instanceof ProtocolError ? err.code !== -32602
-      : err instanceof SdkError ? sdkCode === SdkErrorCode.NotConnected || e.kind === "protocol" // never sent, or an answer the SDK refused
+      : err instanceof SdkError ? sdkCode === SdkErrorCode.NotConnected || (e.kind === "protocol" && sdkCode !== SdkErrorCode.ClientHttpUnexpectedContent) // never sent, or an answer the SDK refused (an HTML page is no answer)
       : err instanceof MCPError || (err as Error | null)?.name === "UnauthorizedError";
     if (answered) return e;
     return new MCPError(e.kind, `${e.message} (the files were uploaded, but the outcome of the call is unknown: the tool may have run; check before calling it again)`, server, e.code, { files: "outcome-unknown", ...(typeof e.data === "object" ? e.data : {}) });

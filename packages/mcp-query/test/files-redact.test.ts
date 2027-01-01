@@ -25,6 +25,8 @@ it("redacts target URLs, headers, form fields, requestState and inline data, and
   });
   const task = redactFiles({ result: { taskId: "t", result: { content: [], _meta: meta({ downloads: [{ name: "a", url: "nonsense S6" }] }) } } });
   expect(JSON.stringify(task)).not.toMatch(/S\d/);
+  const told = redactFiles({ method: "notifications/tasks", params: { taskId: "t", status: "completed", result: { content: [], requestState: "S9", _meta: meta({ downloads: [{ name: "a", url: "https://h.example/S10" }] }) } } });
+  expect(told.params).toMatchObject({ taskId: "t", status: "completed", result: { requestState: "[redacted]", _meta: { [FILES_EXT]: { downloads: [{ name: "a", url: "https://h.example/[redacted]" }] } } } });
   const call = { id: 2, method: "tools/call", params: { name: "t", arguments: { f: { id: "a", mimeType: "a/b", size: 1, data: "S7" }, text: "kept", data: "kept" }, requestState: "S8" } };
   expect(redactFiles(call).params).toEqual({ name: "t", arguments: { f: { id: "a", mimeType: "a/b", size: 1, data: "[redacted]" }, text: "kept", data: "kept" }, requestState: "[redacted]" });
   expect(call.params.requestState).toBe("S8"); // the message on the wire is not touched

@@ -70,6 +70,8 @@ function redactResult(result: Record<string, unknown>): Record<string, unknown> 
 export function redactFiles<T>(message: T): T {
   const m = obj(message);
   const params = obj(m?.params);
+  // A task's status notification carries the finished result, like the answer to `tasks/get`.
+  if (m && params && String(m.method).startsWith("notifications/tasks")) return { ...m, params: redactResult(params) } as T;
   if (m && params) {
     const args = obj(params.arguments);
     const file = (v: unknown): unknown => {
