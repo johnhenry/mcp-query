@@ -11,7 +11,7 @@ import { compilePolicy, policyListAnnotator, policyListFilter, type GateConfig, 
 import { createApproval } from "./approval.js";
 import { eventApprovals, eventNameGuard, eventRateLimit, exceptEventNotices, policyEventFilter } from "./events.js";
 import { forwardsAnything, urlElicitationPolicy } from "./interaction.js";
-import { filesGuard } from "./files.js";
+import { filesGuard, filesProtocolProblem } from "./files.js";
 import { resolveHttpUpstream } from "./upstream-http.js";
 import { validateGateConfig, validateGateUpstream } from "./validate.js";
 import { resolveCodeMode } from "./code-mode/config.js";
@@ -29,6 +29,8 @@ export interface GateClientParts {
   /** The elicitation relay installed on the client (present when any upstream forwards interactions). */
   relay?: InteractionRelay;
   approvals?: InteractionBroker;
+  /** Warn if the files policy expects targets from an upstream whose protocol has none. Call once it is connected. */
+  warnFiles(name: string, upstream: GateUpstream): void;
   /** Drop per-server rateLimit/circuitBreaker state (used when an upstream is removed). */
   dropServer(name: string): void;
   /** The approval hook for "approve" verdicts (undefined without `config.approval`). */
@@ -141,8 +143,16 @@ export async function buildGateClient(config: GateConfig, resolve: (u: GateUpstr
     ...(extensionAllowed(config.extensions, UI_EXT) ? { extensions: { [UI_EXT]: { mimeTypes: ["text/html;profile=mcp-app"] } } } : {}),
   });
   await client.connect();
+  const warnFiles = (name: string, upstream: GateUpstream) => {
+    const conn = client.connection(name);
+    const live = conn?.state === "ready" || conn?.state === "degraded";
+    const problem = filesProtocolProblem(config.experimental?.files, upstream as ConnectionConfig, live ? conn.era : undefined);
+    if (problem) console.warn(`[gate] experimental.files: no file targets from upstream "${name}": ${problem}`);
+  };
+  for (const [name, up] of Object.entries(config.upstreams)) if (name !== opts.skillsOnly?.peer) warnFiles(name, up);
   return {
     client,
+    warnFiles,
     relay,
     approvals: approval?.broker,
     onApprove: approval?.onApprove,
@@ -181,6 +191,7 @@ export async function createGateClient(config: GateConfig): Promise<GateClient> 
   const addUpstream = async (name: string, upstream: GateUpstream) => {
     validateGateUpstream(name, upstream);
     await client.addServer(name, resolveHttpUpstream(upstream));
+    parts.warnFiles(name, upstream);
   };
   const removeUpstream = async (name: string) => {
     await client.removeServer(name);
