@@ -1,5 +1,21 @@
 # @johnhenry/mcp-gate
 
+## 0.14.0
+
+### Minor Changes
+
+- 3de5a81: `versions` works on `{ command }` and `{ url }` upstreams too, for example `versions: ["2026-07-28"]`. Without it they speak the 2025 protocol, as before. Such an upstream can then send file downloads, and for `{ url }` also `path` targets and targets that need the upstream's credential.
+
+  - The gate warns at start when `experimental.files` expects files from an upstream whose protocol has none.
+  - An empty `versions` list, or an entry that is not a date like `2026-07-28`, is now refused when the config is loaded, for every kind of upstream. A `{ transport }` upstream with such an entry could connect before, for example `["latest", "2025-11-25"]`; remove the entry.
+
+### Patch Changes
+
+- 0ffc142: `close()` and `removeServer()` now end a connection for good. If the last connect had failed, or a (re)connect was still under way, the connection came back after the close, for example with a new child process for a stdio server.
+- 06c8dfa: README: says which logins were tested only against mock servers, and how to try them with an account of your own.
+- Updated dependencies [0ffc142]
+  - @johnhenry/mcp-query@0.12.1
+
 ## 0.13.0
 
 ### Minor Changes
