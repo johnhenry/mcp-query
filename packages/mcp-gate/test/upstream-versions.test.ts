@@ -46,12 +46,15 @@ async function upstream(downloads: unknown[], opts: { era?: "modern" | "legacy" 
   return { url: `http://127.0.0.1:${(http.address() as AddressInfo).port}/mcp`, files };
 }
 
+/** The gate's own warnings: mcp-query reports connection trouble on the same console. */
+const gateWarnings = (warn: { mock: { calls: unknown[][] } }) => warn.mock.calls.map((c) => String(c[0])).filter((m) => m.startsWith("[gate]"));
+
 async function gateFor(up: GateUpstream, policy: NonNullable<GateConfig["experimental"]>["files"] = { download: true, allowDownloadHosts: ["127.0.0.1", "files.example.com"] }) {
   const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
   const gate = await createGate({ upstreams: { up }, audit: () => {}, ...(policy ? { experimental: { files: policy } } : {}) });
   closers.push(() => gate.close());
   const targets = async () => (((await gate.client.callTool("up.export", {})) as { _meta?: Record<string, { downloads?: DownloadTarget[] }> })._meta?.[FILES]?.downloads ?? []);
-  return { gate, warnings: () => warn.mock.calls.map((c) => String(c[0])), targets, era: () => gate.client.connection("up")!.era };
+  return { gate, warnings: () => gateWarnings(warn), targets, era: () => gate.client.connection("up")!.era };
 }
 
 const path = (p: string, credentials: "omit" | "include" = "include") => ({ mimeType: "a/b", size: 1, path: p, credentials }) as DownloadTarget;
@@ -146,7 +149,7 @@ describe("files policy on an upstream whose protocol has no file targets", () =>
     const without = vi.spyOn(console, "warn").mockImplementation(() => {});
     const gate = await createGate({ upstreams: { up: { url } }, audit: () => {} });
     closers.push(() => gate.close());
-    expect(without).not.toHaveBeenCalled();
+    expect(gateWarnings(without)).toEqual([]);
   });
 
   it("warns when the server fell back to 2025, and about an upstream added later; a lazy one that may still negotiate is left alone", async () => {
