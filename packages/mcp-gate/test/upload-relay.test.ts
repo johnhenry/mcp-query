@@ -252,6 +252,13 @@ describe("gate: a consumer that did not declare upload", () => {
     }
   });
 
+  it.each(["forward", "deny"] as const)("holds with interactions: %s too, and a consumer that declares upload still gets it", async (interactions) => {
+    const r = await rig({ config: { interactions } });
+    expect((await r.raw({}, META({}))).result).toMatchObject({ isError: true, content: [{ text: expect.stringMatching(/did not declare it/) }] });
+    nothingSent(r);
+    expect(await r.save()).toMatchObject({ content: [{ text: "saved" }] });
+  });
+
   it("is told so by the gate if the upstream asks anyway, and the upstream's -32021 comes through unchanged", async () => {
     const r = await rig();
     const sdk = r.gate.client.connection("up")!.sdk as unknown as { callTool: unknown };
