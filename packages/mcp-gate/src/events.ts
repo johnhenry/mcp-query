@@ -5,18 +5,18 @@
 
 import { argsHash, EVENTS_ERROR, MCPError, sha256Digest, type Operation, type RequestInterceptor } from "@johnhenry/mcp-query";
 import type { AuthzRequest } from "@johnhenry/mcp-query/server";
-import { eventOf, explainPolicy, type ApprovalConfig, type GatePolicy, type PolicyDecision, type PolicyOptions } from "./config.js";
+import { eventOf, explainPolicy, isTaskPush, type ApprovalConfig, type GatePolicy, type PolicyDecision, type PolicyOptions } from "./config.js";
 
 const DELIVERED = "notifications/events/event";
 
 /** What an upstream says about a subscription that is open: it asks for nothing, so it is neither approved nor counted. */
 const NOTICES: readonly string[] = ["notifications/events/terminated", "notifications/events/delivery_status"];
 
-/** Runs `inner` (the circuit breaker, the concurrency cap) for everything but those. */
-export const exceptEventNotices =
+/** Runs `inner` (the circuit breaker, the concurrency cap) for everything but those, and but a pushed task snapshot. */
+export const exceptNotices =
   (inner: RequestInterceptor): RequestInterceptor =>
   (op, next) =>
-    op.kind === "event" && NOTICES.includes(op.method ?? "") ? next(op) : inner(op, next);
+    (op.kind === "event" && NOTICES.includes(op.method ?? "")) || isTaskPush(op) ? next(op) : inner(op, next);
 
 /** SHA-256: the arguments can be as long as a request, and the keys are kept. */
 const digest = async (parts: unknown[]): Promise<string> => (await sha256Digest(new TextEncoder().encode(argsHash(parts)))).value;
@@ -78,6 +78,7 @@ export function eventApprovals(ask: (req: AuthzRequest) => Promise<void>, now: (
   const asking = new Map<string, Promise<void>>();
   return {
     async onApprove(req: AuthzRequest): Promise<void> {
+      if (isTaskPush(req)) return;
       const ev = eventOf(req);
       if (!ev) return ask(req);
       if (ev.list) return; // a catalog view, like `list`: nothing to approve

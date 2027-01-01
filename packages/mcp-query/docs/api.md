@@ -196,7 +196,7 @@ instantiate one `MCPClient` per principal; `context` covers cache isolation + `_
 ## Interceptors (what runs through the chain)
 
 `new MCPClient({ interceptors })` wraps these operations in an onion of `(op, next) => ...` functions.
-`op.kind` is one of `read | call | query | list | prompt | skill | event`; `op.peer` is the server, `op.target`
+`op.kind` is one of `read | call | query | list | prompt | skill | event | task`; `op.peer` is the server, `op.target`
 what it acts on, `op.method` the MCP method where needed.
 
 | Operation | Kind (`op.method`) | `op.target` |
@@ -207,6 +207,7 @@ what it acts on, `op.method` the MCP method where needed.
 | `getPrompt` | `prompt` (`prompts/get`) | prompt name; `op.args` = its arguments |
 | `listSkills` / `getSkill` / `readSkillFile` / `readSkillDirectory` | `skill` (`skills/list`, `skills/get`, `skills/read`, `resources/directory/read`) | `skills` / skill URI / file ref or URI / directory URI |
 | `listEvents`, and every `events/poll` of a `client.events(...)` subscription; with `mode: "stream"`, opening the stream and every pushed event | `event` (`events/list`, `events/poll`; `events/stream`, `notifications/events/event`, `notifications/events/terminated`) | `events` / the event name; for the others `op.args` = the subscription arguments and the result is a poll result (redact `events[].data`) |
+| a task snapshot that a server pushes (`notifications/tasks`, 2025-era connections), before it is cached | `task` (`notifications/tasks`) | `notifications/tasks`; `op.args.taskId` |
 | the catalogs behind `listTools` / `listResources` / `listResourceTemplates` / `listPrompts`, and `discover()` | `list` (`tools/list`, `resources/list`, `resources/templates/list`, `prompts/list`) | `tools` / `resources` / `resourceTemplates` / `prompts` |
 
 Not wrapped (they still bypass the chain): `complete`, `ping`, `setLogLevel`, resource

@@ -489,6 +489,7 @@ export function explainPolicy(
     // Catalog views (`list`) are filtered per item by policyListFilter, and the skills calls have no
     // glob-addressable id: a declarative policy leaves both permissive (use a function policy to gate them).
     if (req.kind === "list" || req.kind === "extension") return { decision: "allow" };
+    if (isTaskPush(req)) return { decision: "allow" }; // names no tool, and asks for nothing
     if (req.kind === "skill") return skillDecision(policy.skills, req);
     const id = idFor(options, req.server, req.target);
     const denied = deny?.find((r) => r.re.test(id));
@@ -522,6 +523,9 @@ export interface EventCall {
   /** The callback URL of a passed-through webhook subscription. */
   deliveryUrl?: unknown;
 }
+
+/** A task snapshot that an upstream pushed to the gate's own client. */
+export const isTaskPush = (op: { kind: string; method?: string }): boolean => op.kind === "task" && op.method === "notifications/tasks";
 
 /** Reads `kind: "event"` and a passed-through `events/*` request (`kind: "extension"`) the same way; undefined for anything else. */
 export function eventOf(op: { kind: string; target: string; method?: string; args?: Record<string, unknown> }): EventCall | undefined {

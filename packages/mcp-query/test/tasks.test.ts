@@ -333,4 +333,37 @@ describe("status pushes (notifications/tasks)", () => {
     await client.close();
     await server.close();
   });
+
+  it("caches a pushed snapshot only as the interceptors let it through; refused or overtaken ones are dropped", async () => {
+    const server = taskServer();
+    const waiting = new Map<string, () => void>();
+    const client = new MCPClient({
+      servers: { s: { transport: server.transport } },
+      interceptors: [
+        async (op, next) => {
+          if (op.method !== "notifications/tasks") return next(op);
+          expect(op).toMatchObject({ kind: "task", peer: "s", target: "notifications/tasks" });
+          const task = (await next(op)) as Task;
+          if (task.statusMessage === "refuse") throw new Error("no");
+          if (task.statusMessage === "slow") await new Promise<void>((r) => waiting.set("slow", r));
+          return { ...task, statusMessage: `seen ${task.statusMessage}` };
+        },
+      ],
+    });
+    await client.connect();
+    const at = new Date().toISOString();
+    const push = (taskId: string, statusMessage: string) => server.notifyTaskStatus({ taskId, status: "working", ttlMs: null, createdAt: at, lastUpdatedAt: at, statusMessage });
+    const shown = (taskId: string) => (client.cache.getSnapshot({ kind: "task", server: "s", taskId })?.data as Task | undefined)?.statusMessage;
+    await push("a", "refuse");
+    await push("b", "slow");
+    await push("b", "second");
+    await push("b", "third");
+    await tick(50);
+    expect([shown("a"), shown("b")]).toEqual([undefined, "seen third"]);
+    waiting.get("slow")!();
+    await tick(20);
+    expect(shown("b")).toBe("seen third");
+    await client.close();
+    await server.close();
+  });
 });

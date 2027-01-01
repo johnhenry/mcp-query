@@ -9,7 +9,7 @@ import { authorize, listFilter, rateLimit, circuitBreaker, extensionAllowed, int
 import { redact } from "./redact.js";
 import { compilePolicy, policyListAnnotator, policyListFilter, type GateConfig, type GateUpstream } from "./config.js";
 import { createApproval } from "./approval.js";
-import { eventApprovals, eventNameGuard, eventRateLimit, exceptEventNotices, policyEventFilter } from "./events.js";
+import { eventApprovals, eventNameGuard, eventRateLimit, exceptNotices, policyEventFilter } from "./events.js";
 import { forwardsAnything, urlElicitationPolicy } from "./interaction.js";
 import { filesGuard } from "./files.js";
 import { resolveHttpUpstream } from "./upstream-http.js";
@@ -94,9 +94,9 @@ export async function buildGateClient(config: GateConfig, resolve: (u: GateUpstr
   const events = config.rateLimit?.eventsPerMinute ? eventRateLimit(config.rateLimit.eventsPerMinute) : undefined;
   if (events) interceptors.push(events.interceptor);
   const cb: CircuitBreaker | undefined = config.circuitBreaker ? circuitBreaker({ ...config.circuitBreaker, keyFn: tenantKey }) : undefined;
-  if (cb) interceptors.push(exceptEventNotices(cb.interceptor));
+  if (cb) interceptors.push(exceptNotices(cb.interceptor));
   const rl: RateLimit | undefined = config.rateLimit ? rateLimit({ concurrency: config.rateLimit.concurrency, keyFn: config.rateLimit.keyFn ?? tenantKey }) : undefined;
-  if (rl) interceptors.push(exceptEventNotices(rl.interceptor));
+  if (rl) interceptors.push(exceptNotices(rl.interceptor));
   if (config.redact?.length) interceptors.push(redact(config.redact));
 
   const rawAudit: (entry: CallAuditEntry) => unknown =

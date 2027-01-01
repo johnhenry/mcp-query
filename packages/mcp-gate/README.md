@@ -469,7 +469,8 @@ up to `taskResolveMs`) and the consumer receives the final result.
   rules (a denied tool cannot be polled) but does not ask for approval again at each poll; a function policy
   sees everything.
 - **Redaction** applies to everything an upstream wrote except what routes the task: id, status and timestamps are never
-  rewritten.
+  rewritten. A snapshot that a 2025-era upstream pushes to `gate.client` (`notifications/tasks`) is redacted before it is cached.
+  A function policy sees it as `kind: "task"`, `method: "notifications/tasks"`; it asks for no approval and counts toward no limit.
 - **Input requests inside a task** follow the same rules as forwarded MRTR rounds: a URL-mode elicitation is
   judged against `urlElicitation` (fails closed), and the consumer's `tasks/update` answers go through
   `answerPolicy` and `redact` before they reach the upstream (`AnswerInfo.surface` is `"task"`).
@@ -557,7 +558,8 @@ rateLimit: { eventsPerMinute: 20 },
   Other arguments make another subscription with an allowance of its own, so this is no quota for a consumer that means harm: it can
   have up to 1000 allowances for each upstream within a minute, after which its further subscriptions share one. With 10,000 in the
   whole gate, new subscriptions of an upstream share one. Whoever has an allowance keeps it. Consumers without a tenant and principal
-  count as one. To keep a consumer out altogether, use the policy or a limit in front of the gate.
+  count as one. Without `inboundAuth` a consumer can claim any partition, so one caller can use up the
+  shared allowances. To keep a consumer out altogether, use the policy or a limit in front of the gate.
   The concurrency cap and the circuit breaker apply as to any call.
 - **Webhooks of a consumer** are delivered by the upstream directly to the callback URL: the gate decides on the subscription, but
   never sees those events, so it cannot redact or count them. Pass `events/subscribe` through only if that is acceptable.

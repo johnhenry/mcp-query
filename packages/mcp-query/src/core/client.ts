@@ -543,6 +543,7 @@ export class MCPClient {
         this.devtools?.emit({ type: "server-state", server: s, state, capabilities: caps });
       },
       onEventsListChanged: (s) => this.eventsCtl.invalidate(s),
+      ...(this.interceptors.length ? { onTaskPushed: (c: ServerConnection, task: DetailedTask) => void this.takeTaskPush(c, task) } : {}),
       onCatalogFetched: (s, kind) => (this.interceptors.length ? this.refreshView(s, kind) : undefined),
       onCapabilitiesChanged: (s, kind) => {
         for (const cb of this.capListeners) cb(s, kind);
@@ -1374,10 +1375,40 @@ export class MCPClient {
   /** Write a task snapshot: terminal snapshots stay fresh for the retention ttlMs, live ones for a poll beat. */
   private writeTaskSnapshot(server: string, task: Task | DetailedTask, context?: CallContext): void {
     const terminal = TERMINAL_STATUSES.includes(task.status);
+    const pushes = this.taskPushes.get(serializeKey(this.taskKey(server, task.taskId, context)));
+    if (pushes) pushes.newest = ++this.taskSeq;
     this.cache.write(this.taskKey(server, task.taskId, context), this.files ? withoutUploadRequest(task) : task, {
       tags: [serverTag(server)],
       staleTime: terminal ? (task.ttlMs ?? undefined) : (task.pollIntervalMs ?? this.taskPollMs),
     });
+  }
+
+  /** Pushed snapshots that are still in the interceptor chain, per cache key, and when the newest one in the cache arrived. */
+  private readonly taskPushes = new Map<string, { pending: number; newest: number }>();
+  private taskSeq = 0;
+  /**
+   * A pushed `notifications/tasks` snapshot, as the interceptor chain lets it through (`kind: "task"`, `method` and `target`
+   * `notifications/tasks`). One that the chain refuses, or that a newer snapshot overtook meanwhile, is dropped.
+   */
+  private async takeTaskPush(conn: ServerConnection, task: DetailedTask): Promise<void> {
+    const server = conn.name;
+    const key = this.taskKey(server, task.taskId);
+    const id = serializeKey(key);
+    const seq = ++this.taskSeq;
+    const pushes = this.taskPushes.get(id) ?? { pending: 0, newest: 0 };
+    this.taskPushes.set(id, pushes);
+    pushes.pending++;
+    try {
+      const op: Operation = { kind: "task", peer: server, target: "notifications/tasks", method: "notifications/tasks", args: { taskId: task.taskId }, state: {} };
+      const seen = (await this.run(op, async () => task)) as DetailedTask | null | undefined;
+      if (!seen || typeof seen !== "object" || seq < pushes.newest || this.conns.get(server) !== conn) return;
+      pushes.newest = seq;
+      this.cache.write(key, this.files ? withoutUploadRequest(seen) : seen, { tags: [serverTag(server)] });
+    } catch {
+      // refused: nothing is shown
+    } finally {
+      if (--pushes.pending === 0) this.taskPushes.delete(id);
+    }
   }
 
   /**

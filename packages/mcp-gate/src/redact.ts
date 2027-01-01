@@ -138,22 +138,24 @@ export function redactValue<T = unknown>(rules: RedactRule[], value: T, options?
 }
 
 const TASK_WORDS = new Set<unknown>(["working", "input_required", "completed", "failed", "cancelled", "task", "complete"]);
-const isTimestamp = (v: unknown) => typeof v === "string" && /^\d{4}-\d\d-\d\dT[\d:.]+(Z|[+-]\d\d:\d\d)$/.test(v);
+/** ISO 8601 with at most microseconds: a longer run of digits could be anything. */
+const TIMESTAMP = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):[0-5]\d:([0-5]\d|60)(\.\d{1,6})?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$/;
+const isTimestamp = (v: unknown) => typeof v === "string" && TIMESTAMP.test(v);
 
 /** What routes a task snapshot or an `input_required` round, as long as it is what it should be. Everything else is content. */
-const ROUTES: Record<string, (v: unknown) => boolean> = {
-  taskId: () => true,
-  // Opaque upstream state, echoed byte for byte on the retry.
-  requestState: () => true,
+const ROUTES: Record<string, (v: unknown, round: boolean) => boolean> = {
+  taskId: (v) => typeof v === "string",
+  // Opaque upstream state, echoed byte for byte on the retry of a round.
+  requestState: (v, round) => round && typeof v === "string",
   status: (v) => TASK_WORDS.has(v),
   resultType: (v) => TASK_WORDS.has(v),
   createdAt: isTimestamp,
   lastUpdatedAt: isTimestamp,
 };
 
-function redactRouted(result: unknown, rules: Compiled[]): unknown {
+function redactRouted(result: unknown, round: boolean, rules: Compiled[]): unknown {
   if (!result || typeof result !== "object" || Array.isArray(result)) return redactDeep(result, rules);
-  return Object.fromEntries(Object.entries(result).map(([k, v]) => [k, Object.hasOwn(ROUTES, k) && ROUTES[k]!(v) ? v : redactDeep(v, rules)]));
+  return Object.fromEntries(Object.entries(result).map(([k, v]) => [k, Object.hasOwn(ROUTES, k) && ROUTES[k]!(v, round) ? v : redactDeep(v, rules)]));
 }
 
 /** What routes an event or a subscription and is echoed back byte for byte (cursor, ids), is matched against the policy (names), or is a schema. */
@@ -195,7 +197,8 @@ export function redact(rules: RedactRule[], options?: RedactOptions): RequestInt
     if (event) return redactEvents(result, event.list, compiled);
     // A tasks-extension result, the handle a task-augmented `tools/call` returns, or an MRTR `input_required` round:
     // everything but what routes it. That a result looks like one says nothing about what else is in it.
-    if (op.kind === "task" || isTaskShaped(result) || isInputRequiredResult(result)) return redactRouted(result, compiled);
+    const round = op.kind !== "task" && isInputRequiredResult(result);
+    if (op.kind === "task" || round || isTaskShaped(result)) return redactRouted(result, round, compiled);
     return redactDeep(result, compiled);
   };
 }
