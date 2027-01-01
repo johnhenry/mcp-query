@@ -472,7 +472,7 @@ export function explainPolicy(
     // `events` rules, so without them only a `deny` that names the event applies.
     const passed = req.kind === "extension";
     const name = ev.list ? (passed ? undefined : req.target) : ev.name;
-    if (name === undefined) return ev.list || !events ? { decision: "allow" } : { decision: "deny" };
+    if (name === undefined) return ev.list || (!events && !ev.badName) ? { decision: "allow" } : { decision: "deny" };
     const id = idFor(options, req.server, name);
     const denied = eventDeny.find((r) => r.re.test(id));
     if (denied) return { decision: "deny", rule: { list: "deny", glob: denied.glob } };
@@ -515,6 +515,8 @@ export interface EventCall {
   list: boolean;
   /** The event's name; undefined when a passed-through request names none. */
   name?: string;
+  /** A passed-through request whose `name` is not a string. Refused by {@link explainPolicy} and the gate. */
+  badName?: true;
   /** The subscription arguments. */
   arguments?: unknown;
   /** The callback URL of a passed-through webhook subscription. */
@@ -532,7 +534,7 @@ export function eventOf(op: { kind: string; target: string; method?: string; arg
   return {
     method: op.target,
     list: op.target === "events/list",
-    ...(typeof a?.name === "string" ? { name: a.name } : {}),
+    ...(typeof a?.name === "string" ? { name: a.name } : a?.name !== undefined && op.target !== "events/list" ? { badName: true as const } : {}),
     arguments: a?.arguments,
     ...(a?.deliveryUrl !== undefined ? { deliveryUrl: a.deliveryUrl } : {}),
   };

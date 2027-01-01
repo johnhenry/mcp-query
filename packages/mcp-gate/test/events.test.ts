@@ -104,6 +104,26 @@ describe("policy.events", () => {
     expect((await pass("events/poll", { name: "deploy.done" })).result.events).toEqual([]);
     expect(src.polls.map((p) => p.name)).toEqual(["deploy.done"]);
   });
+
+  it("refuses a name that is not a string, with any policy or none", async () => {
+    const bad = { kind: "extension" as const, server: "ops", target: "events/poll", method: "events/poll", args: { name: ["secret.leaked"] }, destructive: false, readOnly: false };
+    expect(compilePolicy({ deny: ["ops.secret.*"] })(bad)).toBe("deny");
+    for (const policy of [undefined, () => "allow" as const, { deny: ["ops.secret.*"] }]) {
+      const { pass, src } = await rig({ policy });
+      for (const name of [["secret.leaked"], 7, { a: 1 }]) expect((await pass("events/poll", { name })).error?.code).toBe(-32602);
+      expect(src.polls).toEqual([]);
+    }
+  });
+
+  it("leaves out events of an answer that carry another name than the one that was allowed", async () => {
+    const { pass, open, src } = await rig({ policy: { events: { deny: ["ops.secret.*"] } } });
+    const at = (eventId: string, name: unknown) => ({ eventId, name, timestamp: "2027-01-01T00:00:00Z", data: {} });
+    src.poll = (() => ({ resultType: "complete", events: [at("1", "deploy.done"), at("2", "secret.leaked"), at("3", 5), null], cursor: "c9" })) as never;
+    expect((await pass("events/poll", { name: "deploy.done" })).result).toMatchObject({ cursor: "c9", events: [{ eventId: "1" }] });
+    const sub = open("deploy.done", { cursor: "c0" });
+    await until(() => sub.getSnapshot().cursor === "c9", "the poll");
+    expect(sub.getSnapshot().events.map((e) => e.eventId)).toEqual(["1"]);
+  });
 });
 
 describe("approval of events", () => {
@@ -165,9 +185,40 @@ describe("approval of events", () => {
     t += 3_600_001;
     await poll();
     expect(ask).toHaveBeenCalledTimes(4);
+    await a.onApprove({ kind: "event", server: "other", target: "e", method: "events/poll", args: {}, destructive: false, readOnly: false });
+    expect(ask).toHaveBeenCalledTimes(5);
     a.dropServer("ops");
     await poll();
-    expect(ask).toHaveBeenCalledTimes(5);
+    expect(ask).toHaveBeenCalledTimes(6);
+    await a.onApprove({ kind: "event", server: "other", target: "e", method: "events/poll", args: {}, destructive: false, readOnly: false });
+    expect(ask).toHaveBeenCalledTimes(6); // only the dropped upstream was forgotten
+  });
+
+  it("an approval is for one callback URL; the upstream's own notices ask nothing", async () => {
+    const ask = vi.fn(async () => {});
+    const a = eventApprovals(ask);
+    const hook = (deliveryUrl: string) => a.onApprove({ kind: "extension", server: "ops", target: "events/subscribe", method: "events/subscribe", args: { name: "e", deliveryUrl }, destructive: false, readOnly: false });
+    await hook("https://a.example/x");
+    await hook("https://a.example/x");
+    expect(ask).toHaveBeenCalledTimes(1);
+    await hook("https://evil.example/x");
+    expect(ask).toHaveBeenCalledTimes(2);
+    for (const method of ["notifications/events/terminated", "notifications/events/delivery_status"]) await a.onApprove({ kind: "event", server: "ops", target: "never-asked", method, args: {}, destructive: false, readOnly: false });
+    expect(ask).toHaveBeenCalledTimes(2);
+  });
+
+  it("remembers the 1000 approvals used last", async () => {
+    const ask = vi.fn(async () => {});
+    const a = eventApprovals(ask);
+    const poll = (n: number) => a.onApprove({ kind: "event", server: "ops", target: "e", method: "events/poll", args: { n }, destructive: false, readOnly: false });
+    for (let n = 0; n < 1000; n++) await poll(n);
+    await poll(0); // used again: now the newest
+    expect(ask).toHaveBeenCalledTimes(1000);
+    await poll(1000); // pushes out the one that was idle longest
+    await poll(0);
+    expect(ask).toHaveBeenCalledTimes(1001);
+    await poll(1);
+    expect(ask).toHaveBeenCalledTimes(1002);
   });
 });
 
@@ -186,6 +237,32 @@ describe("redaction of events", () => {
     expect(first!.timestamp).toMatch(/^\d{4}-/);
     expect(sub.getSnapshot().cursor).toBe("c2");
     expect(src.polls.every((p) => p.cursor == null || /^c\d$/.test(String(p.cursor)))).toBe(true);
+  });
+
+  it.skipIf(!hasSdk)("covers the error that ends a stream, which also passes an open breaker and a spent allowance", async () => {
+    const ask = vi.fn(() => "allow" as const);
+    const audit: Array<{ target: string; outcome: string }> = [];
+    const { open, src } = await rig({
+      eventsSdk,
+      redact: [{ pattern: "sk-\\w+" }],
+      policy: { events: { approve: ["ops.*"] } },
+      approval: { handler: ask },
+      rateLimit: { eventsPerMinute: 1, concurrency: 1 },
+      circuitBreaker: { threshold: 1, cooldownMs: 60_000 },
+      audit: (e) => void audit.push(e),
+    });
+    const sub = open("incident.created", { mode: "stream" });
+    await live(sub);
+    const other = open("deploy.done"); // its failing poll opens the breaker
+    src.fail();
+    await until(() => audit.some((e) => e.target === "deploy.done" && e.outcome === "error"), "the failure");
+    other.close();
+    src.terminate({ code: -32024, message: "revoked for sk-abc", data: { key: "sk-abc" } });
+    await sub.done;
+    const error = sub.getSnapshot().error!;
+    expect(error).toMatchObject({ code: -32024, message: "revoked for [REDACTED]", data: { key: "[REDACTED]" } });
+    expect(error.stack ?? "").not.toContain("sk-abc");
+    expect(ask).toHaveBeenCalledTimes(2); // one for each subscription
   });
 
   it("does the same for passed-through requests, and keeps the names and schemas of a listing", async () => {
@@ -240,6 +317,55 @@ describe("rateLimit.eventsPerMinute", () => {
     const waiting = run(own);
     rl.dropServer("ops");
     await expect(waiting).resolves.toBe("ok");
+  });
+
+  /** A passed-through poll for `e` with these arguments; false when it was refused. */
+  const limiter = (perMinute: number, now: () => number) => {
+    const rl = eventRateLimit(perMinute, now);
+    const poll = (n: unknown, context?: object, peer = "ops") =>
+      rl.interceptor({ kind: "extension", peer, target: "events/poll", args: { name: "e", arguments: { n } }, context, state: {} } as Operation, async () => true).catch(() => false) as Promise<boolean>;
+    const fill = async (count: number, context?: object) => {
+      let ok = 0;
+      for (let i = 0; i < count; i++) if (await poll(`x${i}`, context)) ok++;
+      return ok;
+    };
+    return { rl, poll, fill };
+  };
+
+  it("inventing arguments brings a consumer no more than 1000 allowances, and costs nobody else theirs", async () => {
+    let t = 0;
+    const { poll, fill } = limiter(2, () => t);
+    expect(await poll("mine", { partition: "attacker" })).toBe(true);
+    expect(await fill(1100, { partition: "attacker" })).toBe(999 + 2); // one each, then one shared allowance
+    expect(await poll("mine", { partition: "attacker" })).toBe(true); // who has an allowance keeps it
+    expect(await poll("new", { partition: "b" })).toBe(true);
+    t = 60_001; // all idle: cleaned up, and there is room again
+    expect(await fill(1000, { partition: "attacker" })).toBe(1000);
+  });
+
+  it("with 10,000 subscriptions in all, new ones of an upstream share an allowance; dropServer makes room", async () => {
+    const { rl, poll, fill } = limiter(2, () => 0);
+    for (let c = 0; c < 10; c++) expect(await fill(1000, { partition: `p${c}` })).toBe(1000);
+    expect([await poll(1, { partition: "late" }), await poll(2, { partition: "later" }), await poll(3, { partition: "last" })]).toEqual([true, true, false]);
+    expect(await poll(1, { partition: "late" }, "other")).toBe(true); // another upstream's share
+    expect(await poll("x0", { partition: "p3" })).toBe(true);
+    rl.dropServer("ops");
+    expect(await fill(3, { partition: "last" })).toBe(3);
+  });
+
+  it("forgets idle subscriptions after a minute, and keeps digests, not arguments", async () => {
+    let t = 0;
+    const set = vi.spyOn(Map.prototype, "set");
+    const { poll } = limiter(1, () => t);
+    await poll("A".repeat(100_000));
+    const keys = set.mock.calls.map(([k]) => String(k));
+    const made = set.mock.contexts.find((m, i) => typeof (set.mock.calls[i]![1] as { times?: unknown } | null)?.times === "object") as Map<string, unknown>;
+    set.mockRestore();
+    expect(Math.max(...keys.map((k) => k.length))).toBeLessThan(200);
+    expect(made.size).toBe(1);
+    t = 60_001;
+    await poll("other");
+    expect(made.size).toBe(1);
   });
 
   it.skipIf(!hasSdk)("holds a pushed stream back without losing events, and the other rules reach pushed events", async () => {

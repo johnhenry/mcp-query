@@ -41,6 +41,12 @@ describe("jsonSchemaToTS", () => {
     expect(jsonSchemaToTS({ type: ["array", "null"], items: { type: "string" } })).toBe("Array<string> | null");
   });
 
+  it("a schema that says nothing usable is unknown, and never breaks the module", () => {
+    expect(jsonSchemaToTS({ anyOf: [] })).toBe("unknown");
+    const odd = { type: "object", properties: { a: null, b: true, c: false, d: { type: "string", description: 7 } }, required: null } as never;
+    expect(jsonSchemaToTS(odd)).toBe("{\n  a?: unknown;\n  b?: unknown;\n  c?: never;\n  d?: string;\n}");
+  });
+
   it("maps anyOf to a union", () => {
     expect(jsonSchemaToTS({ anyOf: [{ type: "string" }, { type: "number" }] })).toBe("string | number");
   });
@@ -167,6 +173,13 @@ describe("generateEventTypes", () => {
     expect(code).toContain("owner: string | null;");
     expect(code).toMatch(/"deploy\.done": \{\n {4}args: Record<string, unknown>;\n {4}data: Record<string, unknown>;/);
     expect(generateEventTypes([])).toBe("");
+  });
+
+  it("takes the first of two events with one name, and a description only if it is a string", () => {
+    const two = generateEventTypes([{ name: "e", description: { x: 1 }, payloadSchema: { type: "object", properties: { a: { anyOf: [] } } } }, { name: "e", description: "second" }] as never);
+    expect(two).toContain('export type EventName = "e";');
+    expect(two).toContain("a?: unknown;");
+    expect(two).not.toMatch(/second|\/\*\*/);
   });
 
   it("types the data of an event through createTypedHooks, and refuses a wrong field", () => {

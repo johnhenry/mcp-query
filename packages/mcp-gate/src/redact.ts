@@ -182,6 +182,8 @@ export function redact(rules: RedactRule[], options?: RedactOptions): RequestInt
     // bytes, so a rewrite would break verification for everyone downstream. Policy may allow, deny or
     // hold a whole skill for approval; it never edits one. (A skill file read as a plain resource is the same file.)
     if (op.kind === "skill" || (op.kind === "read" && op.target.startsWith("skill://"))) return result;
+    const event = eventOf(op);
+    if (event) return redactEvents(result, event.list, compiled);
     // A tasks-extension result: scrub only what the consumer is shown (the inlined `result` of a completed
     // task, `inputRequests` of one waiting for input, the error and status text); never the ids and counters
     // that route it. The same goes for the handle a task-augmented `tools/call` returns.
@@ -191,8 +193,6 @@ export function redact(rules: RedactRule[], options?: RedactOptions): RequestInt
     if (isInputRequiredResult(result)) {
       return result.inputRequests ? { ...result, inputRequests: redactDeep(result.inputRequests, compiled) } : result;
     }
-    const event = eventOf(op);
-    if (event) return redactEvents(result, event.list, compiled);
     return redactDeep(result, compiled);
   };
 }

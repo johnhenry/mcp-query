@@ -206,7 +206,7 @@ what it acts on, `op.method` the MCP method where needed.
 | `queryTool` | `query` | tool name |
 | `getPrompt` | `prompt` (`prompts/get`) | prompt name; `op.args` = its arguments |
 | `listSkills` / `getSkill` / `readSkillFile` / `readSkillDirectory` | `skill` (`skills/list`, `skills/get`, `skills/read`, `resources/directory/read`) | `skills` / skill URI / file ref or URI / directory URI |
-| `listEvents`, and every `events/poll` of a `client.events(...)` subscription; with `mode: "stream"`, opening the stream and every pushed event | `event` (`events/list`, `events/poll`; `events/stream`, `notifications/events/event`) | `events` / the event name; for the others `op.args` = the subscription arguments and the result is a poll result (redact `events[].data`) |
+| `listEvents`, and every `events/poll` of a `client.events(...)` subscription; with `mode: "stream"`, opening the stream and every pushed event | `event` (`events/list`, `events/poll`; `events/stream`, `notifications/events/event`, `notifications/events/terminated`) | `events` / the event name; for the others `op.args` = the subscription arguments and the result is a poll result (redact `events[].data`) |
 | the catalogs behind `listTools` / `listResources` / `listResourceTemplates` / `listPrompts`, and `discover()` | `list` (`tools/list`, `resources/list`, `resources/templates/list`, `prompts/list`) | `tools` / `resources` / `resourceTemplates` / `prompts` |
 
 Not wrapped (they still bypass the chain): `complete`, `ping`, `setLogLevel`, resource
@@ -515,7 +515,9 @@ sub.close();
   events. `rateLimit` and `circuitBreaker` count every poll, so size them for the poll cadence.
   Push adds `events/stream` and webhook `events/subscribe` (once per open), and both
   `notifications/events/event` (once per delivered event), with the same arguments and result shape, so a
-  redactor written for polls works on all. `op.signal` aborts when the subscription is closed: an interceptor that
+  redactor written for polls works on all. The error with which the server ends such a subscription is thrown inside a
+  `notifications/events/terminated` operation, and a webhook's health is the `deliveryStatus` of the result of a
+  `notifications/events/delivery_status` operation, so what the snapshot shows of both is what the chain let through. `op.signal` aborts when the subscription is closed: an interceptor that
   waits should stop then. `useEventTypes` shows the listing as the chain let it through.
 - **Payloads are untrusted.** Event `data` comes from an external system and can carry prompt
   injection. Treat it like a tool result before it reaches a model.

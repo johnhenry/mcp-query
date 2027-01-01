@@ -333,3 +333,33 @@ describe.skipIf(!hasSdk)(`events mode "stream" on the SDK runtime${hasSdk ? "" :
     expect(stream.headers.get("mcp-param-region")).toBe("eu-1");
   });
 });
+
+describe.skipIf(!hasSdk)("how a stream ends, and the interceptor chain", () => {
+  it("the server's error text passes the interceptors; one that keeps the error leaves its code", async () => {
+    let mode: "redact" | "swallow" = "redact";
+    const guard: RequestInterceptor = async (op, next) => {
+      try {
+        return await next(op);
+      } catch (e) {
+        if (op.method !== "notifications/events/terminated") throw e;
+        if (mode === "swallow") return { events: [] };
+        const { message, code } = e as { message: string; code: number };
+        throw Object.assign(new Error(message.replace(/sk-\w+/, "***")), { code });
+      }
+    };
+    const { src, open } = await setup({ interceptors: [guard] });
+    const end = async () => {
+      const sub = open("incident.created");
+      await live(sub);
+      src.terminate({ code: -32024, message: "revoked: sk-abc", data: { key: "sk-abc" } });
+      await sub.done;
+      return sub.getSnapshot();
+    };
+    const first = await end();
+    expect(first).toMatchObject({ status: "error", error: { code: -32024, message: "revoked: ***" } });
+    mode = "swallow";
+    const second = await end();
+    expect(second).toMatchObject({ status: "error", error: { code: -32024 } });
+    for (const { error } of [first, second]) expect(JSON.stringify([error!.message, error!.stack, error!.data])).not.toContain("sk-abc");
+  });
+});

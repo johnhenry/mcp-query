@@ -83,7 +83,7 @@ export function Cockpit({
 
         <aside className="cockpit__side">
           {selected && connections.includes(selected) ? (
-            <DrillDown client={client} server={selected} />
+            <DrillDown key={selected} client={client} server={selected} />
           ) : (
             <section className="drill drill--empty">
               <p className="muted">Select a tile to inspect its tools and start watching read-only ones.</p>

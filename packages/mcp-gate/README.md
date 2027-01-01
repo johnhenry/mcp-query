@@ -542,16 +542,22 @@ rateLimit: { eventsPerMinute: 20 },
 - **Policy.** Globs match `server.<event name>`. They add to the general rules: `deny` or `events.deny` denies; then `events.allow`
   must match, or `allow` where there is no `events.allow`; then `events.approve` or `approve` asks. Without `policy.events` the general
   rules judge the gate's own subscriptions, and only `deny` applies to passed-through requests. With it, a passed-through `events/*`
-  request that names no event is denied. A function policy sees the event in `req.target`, or for `kind: "extension"` in
+  request that names no event is denied. A `name` that is not a string is always refused, and events that carry another name than
+  the one asked for are left out. A function policy sees the event in `req.target`, or for `kind: "extension"` in
   `req.args.name` (with `arguments` and a webhook's `deliveryUrl`, never its secret).
 - **Approval** is asked when a subscription starts and remembered for the same upstream, event, arguments, tenant and principal
   until it was idle for an hour (a webhook: 25 hours), not asked at each poll or event. This holds for a function policy's `"approve"` too.
-  Without a tenant and principal ([Multi-tenancy](#multi-tenancy)) all consumers share one approval.
-- **Redaction** covers `data` and every other text an upstream wrote, but not what routes an event: `eventId`, `name`, `timestamp`,
+  Without a tenant and principal ([Multi-tenancy](#multi-tenancy)) all consumers share one approval, and share it with the gate's own
+  app: what was approved for `gate.client` is not asked about again for them.
+- **Redaction** covers `data` and every other text an upstream wrote, the error that ends a subscription included, but not what routes an event: `eventId`, `name`, `timestamp`,
   cursors, and the names and schemas of a listing.
 - **`rateLimit.eventsPerMinute`**: at most that many polls, subscription openings and delivered events in any 60 seconds for one
   subscription (a poll counts once, whatever it brings). The gate's own subscription waits for its turn, and loses nothing.
   A passed-through request is refused at once with -32025 (`data: { limit, max, retryAfterMs }`), which clients retry from their cursor.
+  Other arguments make another subscription with an allowance of its own, so this is no quota for a consumer that means harm: it can
+  have up to 1000 allowances for each upstream within a minute, after which its further subscriptions share one. With 10,000 in the
+  whole gate, new subscriptions of an upstream share one. Whoever has an allowance keeps it. Consumers without a tenant and principal
+  count as one. To keep a consumer out altogether, use the policy or a limit in front of the gate.
   The concurrency cap and the circuit breaker apply as to any call.
 - **Webhooks of a consumer** are delivered by the upstream directly to the callback URL: the gate decides on the subscription, but
   never sees those events, so it cannot redact or count them. Pass `events/subscribe` through only if that is acceptable.

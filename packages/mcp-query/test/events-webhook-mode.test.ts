@@ -1,5 +1,6 @@
 // `mode: "webhook"` (events/subscribe) end to end: mcp-query's client and receiver against the SDK's own Events server,
 // whose signed POSTs go straight into the handler. Needs the SDK's Events runtime (>= 2.6.0); the refusals run everywhere.
+import { createHmac } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import * as z from "zod";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
@@ -134,6 +135,59 @@ describe.skipIf(!hasSdk)('events mode "webhook" on the SDK runtime', () => {
     await until(() => ns(sub).length === 1, "the event");
     expect(sub.getSnapshot().events[0]!.data.secret).toBe("***");
     expect(seen).toEqual(["events/list events", "events/subscribe incident.created", "notifications/events/event incident.created"]);
+  });
+
+  /** What a redactor of an app's own does: results and errors, whatever the operation. */
+  const scrub = (v: unknown) => JSON.parse(JSON.stringify(v ?? null).replaceAll("sk-secret", "***")) as unknown;
+  const redacting: RequestInterceptor = async (op, next) => {
+    try {
+      return scrub(await next(op));
+    } catch (e) {
+      const { message, code, data } = e as { message: string; code?: number; data?: unknown };
+      throw Object.assign(new Error(scrub(message) as string), { code, data: scrub(data) });
+    }
+  };
+
+  it("the error of a signed `terminated` POST reaches the app only as the interceptor chain let it through", async () => {
+    const methods: string[] = [];
+    const { incidents, posts, wire, hook, open } = await setup({ interceptors: [(op, next) => (methods.push(op.method ?? ""), next(op)), redacting] });
+    const sub = open();
+    await until(() => sub.getSnapshot().status === "live", "the subscription");
+    await incidents.emit({ data: { n: 1 } });
+    await until(() => ns(sub).length === 1, "the event");
+    const secret = wire.find((w) => w.method === "events/subscribe")!.params.delivery.secret as string;
+    const body = JSON.stringify({ type: "terminated", error: { code: -32024, message: "revoked for sk-secret", data: { key: "sk-secret" } } });
+    const ts = String(Math.floor(Date.now() / 1000));
+    const signature = `v1,${createHmac("sha256", Buffer.from(secret.slice("whsec_".length), "base64")).update(`msg_end.${ts}.${body}`).digest("base64")}`;
+    const res = await hook(new Request(URL_, { method: "POST", headers: { ...posts.at(-1)!.headers, "webhook-id": "msg_end", "webhook-timestamp": ts, "webhook-signature": signature }, body }));
+    expect(res.ok).toBe(true);
+    await sub.done;
+    const { status, error } = sub.getSnapshot();
+    expect({ status, code: error?.code, message: error?.message, data: error?.data }).toEqual({ status: "error", code: -32024, message: "revoked for ***", data: { key: "***" } });
+    expect(error?.stack ?? "").not.toContain("sk-secret");
+    expect(methods.at(-1)).toBe("notifications/events/terminated");
+  });
+
+  it("deliveryStatus is shown as the chain let it through, and not at all when that refuses", async () => {
+    let refuse = false;
+    const real = await eventsSdk();
+    let health: { active: boolean; lastError: string } | undefined = { active: false, lastError: "401 for sk-secret" };
+    class Reporting extends real.EventsClientExtension {
+      override async subscribe(o: never) {
+        const sub = await super.subscribe(o);
+        Object.defineProperty(sub, "deliveryStatus", { get: () => health, configurable: true });
+        return sub;
+      }
+    }
+    const deny: RequestInterceptor = (op, next) => (refuse && op.method === "notifications/events/delivery_status" ? Promise.reject(new Error("no")) : next(op));
+    const { open } = await setup({ eventsSdk: async () => ({ ...real, EventsClientExtension: Reporting }) as never, interceptors: [deny, redacting] });
+    const sub = open();
+    await until(() => sub.getSnapshot().deliveryStatus !== undefined, "the status");
+    expect(sub.getSnapshot().deliveryStatus).toEqual({ active: false, lastError: "401 for ***" });
+    refuse = true;
+    health = { active: false, lastError: "500 for sk-secret" };
+    await until(() => sub.getSnapshot().deliveryStatus === undefined, "the refused status to be gone");
+    expect(sub.getSnapshot().status).toBe("live");
   });
 
   it("survives a reconnect: the handler follows the new SDK client and delivery goes on", async () => {

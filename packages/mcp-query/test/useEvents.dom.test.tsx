@@ -135,6 +135,9 @@ describe("useEventTypes", () => {
     await waitFor(() => expect(screen.getByTestId("error").textContent).toContain("denied by policy"));
     expect(screen.queryByText("s/incident.created")).toBeNull();
     expect(screen.getByTestId("loading").textContent).toBe("false");
+    expect(gated.eventTypesView("s")).toMatchObject({ types: [], error: { code: -32003 } });
+    await gated.removeServer("s"); // another server may take the name: nothing of this one is shown for it
+    expect(gated.eventTypesView("s")).toBeUndefined();
     await teardown(gated, server);
   });
 });

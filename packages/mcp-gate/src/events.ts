@@ -3,16 +3,41 @@
 // an `events/*` method when a consumer's request is passed through. `eventOf` (./config.ts) reads both, so the rules, the
 // approval memory and the limiter below treat them alike. Browser-safe.
 
-import { argsHash, EVENTS_ERROR, type Operation, type RequestInterceptor } from "@johnhenry/mcp-query";
+import { argsHash, EVENTS_ERROR, MCPError, sha256Digest, type Operation, type RequestInterceptor } from "@johnhenry/mcp-query";
 import type { AuthzRequest } from "@johnhenry/mcp-query/server";
 import { eventOf, explainPolicy, type ApprovalConfig, type GatePolicy, type PolicyDecision, type PolicyOptions } from "./config.js";
 
 const DELIVERED = "notifications/events/event";
 
-/** One subscription: same upstream, event, arguments, tenant and principal (and callback URL, for a webhook). */
-function subscriptionKey(server: string, ev: { name?: string; arguments?: unknown; deliveryUrl?: unknown }, context: Operation["context"]): string {
-  return argsHash([server, ev.name ?? "", ev.arguments ?? {}, ev.deliveryUrl ?? "", context?.partition ?? "", (context?.meta as { principal?: unknown } | undefined)?.principal ?? ""]);
-}
+/** What an upstream says about a subscription that is open: it asks for nothing, so it is neither approved nor counted. */
+const NOTICES: readonly string[] = ["notifications/events/terminated", "notifications/events/delivery_status"];
+
+/** Runs `inner` (the circuit breaker, the concurrency cap) for everything but those. */
+export const exceptEventNotices =
+  (inner: RequestInterceptor): RequestInterceptor =>
+  (op, next) =>
+    op.kind === "event" && NOTICES.includes(op.method ?? "") ? next(op) : inner(op, next);
+
+/** SHA-256: the arguments can be as long as a request, and the keys are kept. */
+const digest = async (parts: unknown[]): Promise<string> => (await sha256Digest(new TextEncoder().encode(argsHash(parts)))).value;
+
+const consumerOf = (server: string, context: Operation["context"]): unknown[] => [server, context?.partition ?? "", (context?.meta as { principal?: unknown } | undefined)?.principal ?? ""];
+
+/** One subscription: same upstream, tenant and principal, event, arguments (and callback URL, for a webhook). */
+const subscriptionKey = (server: string, ev: { name?: string; arguments?: unknown; deliveryUrl?: unknown }, context: Operation["context"]): Promise<string> =>
+  digest([...consumerOf(server, context), ev.name ?? "", ev.arguments ?? {}, ev.deliveryUrl ?? ""]);
+
+/**
+ * Refuses a passed-through `name` that is not a string, which no rule could be matched against, and leaves out events that do
+ * not carry the name that was asked for (and judged): of the answer to a poll, and of what is pushed.
+ */
+export const eventNameGuard: RequestInterceptor = async (op, next) => {
+  const ev = eventOf(op);
+  if (ev?.badName) throw new MCPError("protocol", `${op.target}: "name" must be a string`, op.peer, EVENTS_ERROR.InvalidParams);
+  const result = await next(op);
+  const events = ev?.name !== undefined ? (result as { events?: unknown } | null)?.events : undefined;
+  return Array.isArray(events) ? { ...(result as object), events: events.filter((e) => (e as { name?: unknown } | null)?.name === ev!.name) } : result;
+};
 
 /**
  * Hides the event types a declarative policy denies from `events/list`, the gate's own listing and a passed-through one.
@@ -56,8 +81,8 @@ export function eventApprovals(ask: (req: AuthzRequest) => Promise<void>, now: (
       const ev = eventOf(req);
       if (!ev) return ask(req);
       if (ev.list) return; // a catalog view, like `list`: nothing to approve
-      if (ev.method === "events/unsubscribe") return;
-      const key = subscriptionKey(req.server, ev, req.context);
+      if (ev.method === "events/unsubscribe" || NOTICES.includes(ev.method)) return;
+      const key = await subscriptionKey(req.server, ev, req.context);
       const ok = granted.get(key);
       granted.delete(key); // re-inserted below: the map stays ordered by last use
       const grant = () => {
@@ -97,9 +122,14 @@ export class EventRateLimitError extends Error {
 }
 
 const WINDOW_MS = 60_000;
+/** Subscriptions with an allowance of their own: for one consumer (same upstream, tenant and principal), and in all. */
+const MAX_BUCKETS_PER_CONSUMER = 1000;
+const MAX_BUCKETS = 10_000;
 
 interface Bucket {
   server: string;
+  /** Whose it is; undefined for a shared one. */
+  consumer?: string;
   /** When each operation of the last minute went through, oldest first (at most `perMinute`). */
   times: number[];
   waiting: Set<() => void>;
@@ -109,21 +139,43 @@ interface Bucket {
  * At most `perMinute` polls, subscription openings and delivered events in any 60 seconds for one subscription (same
  * upstream, event, arguments, tenant and principal). The gate's own subscriptions wait for their turn, which slows the
  * poll loop or holds a stream back; a passed-through request is refused at once with {@link EventRateLimitError}.
+ *
+ * Memory is bounded. A consumer that used more than 1000 subscriptions of an upstream within a minute shares one allowance for
+ * the further ones; with 10,000 in all, new subscriptions of an upstream share one. Those that have their own keep it, so
+ * inventing arguments neither brings endless allowances nor blocks anyone who is already subscribed.
  */
 export function eventRateLimit(perMinute: number, now: () => number = Date.now): { interceptor: RequestInterceptor; dropServer(server: string): void } {
   const buckets = new Map<string, Bucket>();
+  const perConsumer = new Map<string, number>();
   let swept = now();
 
-  const sweep = (t: number) => {
-    if (t - swept < WINDOW_MS) return;
+  const drop = (key: string, { consumer }: Bucket) => {
+    buckets.delete(key);
+    if (consumer === undefined) return;
+    const left = perConsumer.get(consumer)! - 1;
+    if (left) perConsumer.set(consumer, left);
+    else perConsumer.delete(consumer);
+  };
+  const sweep = (t: number, every: number) => {
+    if (t - swept < every) return;
     swept = t;
-    for (const [k, b] of buckets) if (!b.waiting.size && (b.times.at(-1) ?? 0) <= t - WINDOW_MS) buckets.delete(k);
+    for (const [k, b] of buckets) if (!b.waiting.size && (b.times.at(-1) ?? 0) <= t - WINDOW_MS) drop(k, b);
+  };
+  const bucketOf = (key: string, consumer: string, server: string, t: number): Bucket => {
+    const known = buckets.get(key);
+    if (known) return known;
+    const crowded = () => (perConsumer.get(consumer) ?? 0) >= MAX_BUCKETS_PER_CONSUMER;
+    if (crowded() || buckets.size >= MAX_BUCKETS) sweep(t, 1000);
+    const shared = crowded() ? `consumer ${consumer}` : buckets.size >= MAX_BUCKETS ? `upstream ${server}` : undefined;
+    const bucket = (shared !== undefined && buckets.get(shared)) || { server, times: [], waiting: new Set<() => void>(), ...(shared === undefined ? { consumer } : {}) };
+    buckets.set(shared ?? key, bucket);
+    if (shared === undefined) perConsumer.set(consumer, (perConsumer.get(consumer) ?? 0) + 1);
+    return bucket;
   };
   /** 0 when the operation may go (and is counted), else how long until a place is free. */
-  const take = (key: string, server: string): { wait: number; bucket: Bucket } => {
+  const take = (key: string, consumer: string, server: string): { wait: number; bucket: Bucket } => {
     const t = now();
-    let bucket = buckets.get(key);
-    if (!bucket) buckets.set(key, (bucket = { server, times: [], waiting: new Set() }));
+    const bucket = bucketOf(key, consumer, server, t);
     while (bucket.times.length && bucket.times[0]! <= t - WINDOW_MS) bucket.times.shift();
     if (bucket.times.length < perMinute) {
       bucket.times.push(t);
@@ -151,11 +203,12 @@ export function eventRateLimit(perMinute: number, now: () => number = Date.now):
   return {
     interceptor: async (op, next) => {
       const ev = eventOf(op);
-      if (!ev || ev.list || ev.method === "events/unsubscribe") return next(op);
-      const key = subscriptionKey(op.peer, ev, op.context);
-      sweep(now());
+      if (!ev || ev.list || ev.method === "events/unsubscribe" || NOTICES.includes(ev.method)) return next(op);
+      const key = await subscriptionKey(op.peer, ev, op.context);
+      const consumer = await digest(consumerOf(op.peer, op.context));
+      sweep(now(), WINDOW_MS);
       for (;;) {
-        const { wait, bucket } = take(key, op.peer);
+        const { wait, bucket } = take(key, consumer, op.peer);
         if (wait <= 0) return next(op);
         if (op.kind !== "event") throw new EventRateLimitError(perMinute, wait);
         await pause(bucket, wait, op.signal);
@@ -164,7 +217,7 @@ export function eventRateLimit(perMinute: number, now: () => number = Date.now):
     dropServer(server) {
       for (const [k, b] of buckets) {
         if (b.server !== server) continue;
-        buckets.delete(k);
+        drop(k, b);
         for (const go of [...b.waiting]) go(); // they go on, and fail on the server that is gone
       }
     },

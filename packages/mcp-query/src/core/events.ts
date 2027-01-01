@@ -887,10 +887,12 @@ class StreamSubscription extends BaseSubscription {
       // Heartbeats move the position while nothing matches. The SDK's cursor never passes an event that is still
       // queued or being handled, so between events it is safe to persist, and a quiet stream's saved cursor stays fresh.
       let waiting = false;
+      let health: SdkDeliveryStatus | undefined;
       const syncCursor = () => {
         const at = (sub as SdkEventSubscription).cursor;
-        const health = (sub as SdkEventSubscription).deliveryStatus;
-        if (!this.ended && !sameStatus(health, this.snap.deliveryStatus)) this.patch({ deliveryStatus: health });
+        const reported = (sub as SdkEventSubscription).deliveryStatus;
+        if (!this.ended && !reported && this.snap.deliveryStatus) this.patch({ deliveryStatus: undefined });
+        if (!this.ended && reported && !sameStatus(reported, health)) void this.showHealth((health = reported), () => health === reported);
         if (waiting && !this.ended && at !== null && at !== this.cursor) this.ingest({ events: [], cursor: at }, this.cursor);
       };
       sync = setInterval(syncCursor, CURSOR_SYNC_MS);
@@ -902,7 +904,11 @@ class StreamSubscription extends BaseSubscription {
           next = await it.next();
         } catch (err) {
           syncCursor(); // every delivered event is finished
-          throw err;
+          if (this.ended) throw err;
+          // The server's own words, like a failed poll: what the app sees of them went through the chain.
+          await this.chain("notifications/events/terminated", () => Promise.reject(err as Error));
+          const code = (err as { code?: unknown } | null)?.code;
+          throw new MCPError("protocol", "the event subscription was ended", this.server, typeof code === "number" ? code : undefined); // an interceptor kept the error
         } finally {
           waiting = false;
         }
@@ -925,6 +931,13 @@ class StreamSubscription extends BaseSubscription {
       cancel();
       release();
     }
+  }
+
+  /** Shows a webhook's delivery health (`lastError` is text of the server) as the chain lets it through, and nothing if it refuses. */
+  private async showHealth(reported: SdkDeliveryStatus, current: () => boolean): Promise<void> {
+    const res = await this.chain("notifications/events/delivery_status", async () => ({ events: [], deliveryStatus: reported })).catch(() => undefined);
+    const deliveryStatus = res?.deliveryStatus as SdkDeliveryStatus | undefined;
+    if (!this.ended && current() && !sameStatus(deliveryStatus, this.snap.deliveryStatus)) this.patch({ deliveryStatus });
   }
 
   /** One `kind: "event"` operation, shaped like a poll: the arguments in, a poll result out. */

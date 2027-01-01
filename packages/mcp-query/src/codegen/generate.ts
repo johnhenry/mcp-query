@@ -47,12 +47,14 @@ export interface TemplateLike {
 
 /** Convert a single JSON Schema node to a TS type expression. */
 export function jsonSchemaToTS(schema: JSONSchema | undefined, indent = 0): string {
-  if (!schema) return "unknown";
+  // A schema comes from the server: `true`, `null` or nonsense promises nothing.
+  if (!schema || typeof schema !== "object") return (schema as unknown) === false ? "never" : "unknown";
   if (schema.const !== undefined) return JSON.stringify(schema.const);
-  if (schema.enum) return schema.enum.map((v) => JSON.stringify(v)).join(" | ") || "never";
-  if (schema.anyOf) return schema.anyOf.map((s) => jsonSchemaToTS(s, indent)).join(" | ");
-  if (schema.oneOf) return schema.oneOf.map((s) => jsonSchemaToTS(s, indent)).join(" | ");
+  if (Array.isArray(schema.enum)) return schema.enum.map((v) => JSON.stringify(v)).join(" | ") || "never";
+  if (Array.isArray(schema.anyOf) && schema.anyOf.length) return schema.anyOf.map((s) => jsonSchemaToTS(s, indent)).join(" | ");
+  if (Array.isArray(schema.oneOf) && schema.oneOf.length) return schema.oneOf.map((s) => jsonSchemaToTS(s, indent)).join(" | ");
 
+  if (schema.type === undefined && !schema.properties && (schema.anyOf || schema.oneOf)) return "unknown"; // an empty or broken list
   if (Array.isArray(schema.type)) {
     const union = schema.type.map((type) => jsonSchemaToTS({ ...schema, type }, indent));
     return [...new Set(union)].join(" | ") || "unknown";
@@ -84,13 +86,18 @@ function objectToTS(schema: JSONSchema, indent: number): string {
   }
   const pad = "  ".repeat(indent + 1);
   const closePad = "  ".repeat(indent);
-  const required = new Set(schema.required ?? []);
+  const required = new Set(Array.isArray(schema.required) ? schema.required : []);
   const lines = Object.entries(props).map(([key, sub]) => {
     const optional = required.has(key) ? "" : "?";
-    const doc = sub.description ? `${pad}/** ${sub.description.replace(/\*\//g, "*\\/")} */\n` : "";
+    const doc = docComment(sub?.description, pad);
     return `${doc}${pad}${tsKey(key)}${optional}: ${jsonSchemaToTS(sub, indent + 1)};`;
   });
   return `{\n${lines.join("\n")}\n${closePad}}`;
+}
+
+/** A doc comment line, or nothing without a description (or with one that is no string). */
+function docComment(description: unknown, pad: string): string {
+  return typeof description === "string" && description ? `${pad}/** ${description.replace(/\*\//g, "*\\/")} */\n` : "";
 }
 
 function tsKey(key: string): string {
@@ -133,7 +140,7 @@ export function generateToolTypes(tools: ToolLike[], opts: { banner?: boolean } 
 
   const entries = sorted
     .map((t) => {
-      const doc = t.description ? `  /** ${t.description.replace(/\*\//g, "*\\/")} */\n` : "";
+      const doc = docComment(t.description, "  ");
       return `${doc}  ${JSON.stringify(t.name)}: {\n    args: ${jsonSchemaToTS(t.inputSchema, 2)};\n    result: ${resultToTS(t.outputSchema)};\n  };`;
     })
     .join("\n");
@@ -173,11 +180,12 @@ export function generatePromptTypes(prompts: PromptLike[]): string {
  */
 export function generateEventTypes(events: EventLike[]): string {
   if (!events.length) return "";
-  const sorted = [...events].sort((a, b) => a.name.localeCompare(b.name));
+  // A name listed twice: the first entry counts, as it does for `client.events`.
+  const sorted = events.filter((e, i) => events.findIndex((x) => x.name === e.name) === i).sort((a, b) => a.name.localeCompare(b.name));
   const loose: JSONSchema = { type: "object" };
   const entries = sorted
     .map((e) => {
-      const doc = e.description ? `  /** ${e.description.replace(/\*\//g, "*\\/")} */\n` : "";
+      const doc = docComment(e.description, "  ");
       return `${doc}  ${JSON.stringify(e.name)}: {\n    args: ${jsonSchemaToTS(e.inputSchema ?? loose, 2)};\n    data: ${jsonSchemaToTS(e.payloadSchema ?? loose, 2)};\n  };`;
     })
     .join("\n");

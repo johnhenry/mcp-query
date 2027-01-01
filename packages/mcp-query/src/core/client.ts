@@ -1244,7 +1244,9 @@ export class MCPClient {
    * `events/subscribe` for `mode: "webhook"`). Returns at once with a subscribable
    * (`subscribe` / `getSnapshot` / `close`); it resumes from its last cursor after a reconnect,
    * honours the server's poll interval, dedupes on `eventId` and reports `truncated` as a gap.
-   * Each poll, and each pushed event, is a `kind: "event"` operation through the interceptor chain.
+   * Each poll, each pushed event, the error that ends a stream (`method: "notifications/events/terminated"`) and a
+   * webhook's reported health (`"notifications/events/delivery_status"`) is a `kind: "event"` operation through the
+   * interceptor chain.
    */
   events(server: string, name: string, input: Record<string, unknown> = {}, opts: EventsOpts = {}): EventSubscription {
     return this.eventsCtl.open(server, name, input, opts);

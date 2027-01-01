@@ -9,7 +9,7 @@ import { authorize, listFilter, rateLimit, circuitBreaker, extensionAllowed, int
 import { redact } from "./redact.js";
 import { compilePolicy, policyListAnnotator, policyListFilter, type GateConfig, type GateUpstream } from "./config.js";
 import { createApproval } from "./approval.js";
-import { eventApprovals, eventRateLimit, policyEventFilter } from "./events.js";
+import { eventApprovals, eventNameGuard, eventRateLimit, exceptEventNotices, policyEventFilter } from "./events.js";
 import { forwardsAnything, urlElicitationPolicy } from "./interaction.js";
 import { filesGuard } from "./files.js";
 import { resolveHttpUpstream } from "./upstream-http.js";
@@ -51,7 +51,7 @@ export async function buildGateClient(config: GateConfig, resolve: (u: GateUpstr
   };
 
   // Order is the onion (outermost first): resolve tenant, deny early, protect, then redact the result.
-  const interceptors: RequestInterceptor[] = [populatePartition];
+  const interceptors: RequestInterceptor[] = [populatePartition, eventNameGuard];
   // `skillsOnly`: an upstream that exists to publish skills (the gate's own). Its skill files are also resources, and the
   // skills extension registers a resource template; a consumer that never asked for skills must not see either, so keep
   // both out of the catalog views. Skills themselves are listed and read through skills/list, not these catalogs.
@@ -94,9 +94,9 @@ export async function buildGateClient(config: GateConfig, resolve: (u: GateUpstr
   const events = config.rateLimit?.eventsPerMinute ? eventRateLimit(config.rateLimit.eventsPerMinute) : undefined;
   if (events) interceptors.push(events.interceptor);
   const cb: CircuitBreaker | undefined = config.circuitBreaker ? circuitBreaker({ ...config.circuitBreaker, keyFn: tenantKey }) : undefined;
-  if (cb) interceptors.push(cb.interceptor);
+  if (cb) interceptors.push(exceptEventNotices(cb.interceptor));
   const rl: RateLimit | undefined = config.rateLimit ? rateLimit({ concurrency: config.rateLimit.concurrency, keyFn: config.rateLimit.keyFn ?? tenantKey }) : undefined;
-  if (rl) interceptors.push(rl.interceptor);
+  if (rl) interceptors.push(exceptEventNotices(rl.interceptor));
   if (config.redact?.length) interceptors.push(redact(config.redact));
 
   const rawAudit: (entry: CallAuditEntry) => unknown =
