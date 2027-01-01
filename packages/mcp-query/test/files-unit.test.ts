@@ -78,11 +78,17 @@ describe("files: hosts and addresses", () => {
     expect(hostMatches("x", undefined)).toBe(false);
   });
   it("classifies loopback and non-global addresses", () => {
-    for (const h of ["localhost", "a.localhost", "127.0.0.1", "[::1]", "::ffff:127.0.0.1"]) expect(isLoopbackHost(h), h).toBe(true);
+    for (const h of ["localhost", "a.localhost", "localhost.", "a.localhost.", "127.0.0.1", "[::1]", "::ffff:127.0.0.1"]) expect(isLoopbackHost(h), h).toBe(true);
     for (const h of ["0.0.0.0", "10.1.2.3", "100.64.0.1", "169.254.169.254", "172.16.0.1", "172.31.255.255", "192.168.1.1", "198.18.0.1", "224.0.0.1", "255.255.255.255", "::", "::1", "fe80::1", "fc00::1", "fd12::1", "ff02::1", "2001:db8::1", "::ffff:10.0.0.1", "::ffff:a00:1", "192.0.2.5", "203.0.113.9", "198.51.100.1"]) {
       expect(isNonGlobalAddress(h), h).toBe(true);
     }
-    for (const h of ["8.8.8.8", "172.32.0.1", "100.63.0.1", "2606:4700::1", "files.example.com", "::ffff:8.8.8.8"]) expect(isNonGlobalAddress(h), h).toBe(false);
+    for (const h of ["8.8.8.8", "172.32.0.1", "100.63.0.1", "2606:4700::1", "files.example.com", "files.example.com.", "::ffff:8.8.8.8", "::ffff:808:808", "64:ff9b::8.8.8.8", "2002:808:808::1", "2001:4860:4860::8888", "2a00::1", "[2606:4700::1]"]) expect(isNonGlobalAddress(h), h).toBe(false);
+    for (const h of ["::127.0.0.1", "::7f00:1", "::ffff:0:127.0.0.1", "64:ff9b::10.0.0.1", "64:ff9b:1::", "64:ff9b:1:5::808:808", "2002:7f00:1::", "2002:a00:1::5", "fec0::1", "feff::1", "100::", "100::5", "2001:0:1::1", "2001:db8:0:0::1", "2001:2::1", "3fff::1", "5f00::1", "fe80::1%eth0", "0:0:0:0:0:0:0:1", "[fd00::1]", "1::2::3", "::1.2.3", "1:2"]) {
+      expect(isNonGlobalAddress(h), h).toBe(true);
+    }
+    for (const host of ["localhost.", "[::127.0.0.1]", "[64:ff9b:1::1]", "[2002:7f00:1::]", "[fec0::1]", "[100::1]"]) {
+      expect(() => checkTarget({ fileId: "a", url: `https://${host}/u`, credentials: "omit" }, "upload", opts), host).toThrow(/loopback, private or link-local/);
+    }
   });
 });
 
