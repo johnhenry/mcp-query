@@ -64,9 +64,11 @@ Traps (all verified against the implementation):
 
 | Shape | Use |
 | --- | --- |
-| `{ command, args?, env? }` | stdio child process |
-| `{ url, headers?, getToken? }` | Streamable HTTP; `getToken` returns a bearer token per request |
+| `{ command, args?, env?, versions? }` | stdio child process |
+| `{ url, headers?, getToken?, versions? }` | Streamable HTTP; `getToken` returns a bearer token per request |
 | `{ transport: () => Transport, ... }` | any mcp-query `ConnectionConfig` |
+
+Upstreams speak the 2025 protocol by default. Set `versions: ["2026-07-28"]` on one that should speak the newer protocol.
 
 The key you choose is the namespace agents see. Pick short, stable names; renaming one changes
 every tool id and every policy glob.

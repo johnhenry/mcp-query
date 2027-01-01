@@ -134,6 +134,7 @@ export async function createGate(config: GateConfig): Promise<Gate> {
   const addUpstream = async (name: string, upstream: GateUpstream) => {
     validateGateUpstream(name, upstream);
     await client.addServer(name, resolveUpstream(upstream));
+    parts.warnFiles(name, upstream);
     // tools/resources/prompts list_changed already fires: addServer shares the same
     // capability-listener wiring an eager-connected server gets at construction time.
   };

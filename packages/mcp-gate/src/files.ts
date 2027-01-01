@@ -38,6 +38,25 @@ export interface GateFilesPolicy {
   download?: boolean;
 }
 
+/** The first protocol revision the extension exists in. */
+const FIRST_REVISION = "2026-07-28";
+
+/**
+ * Why an upstream cannot send file targets although the policy expects some, or undefined if it can (or if that
+ * is not known yet: a lazy upstream that may still negotiate). `era` is what a live connection negotiated.
+ */
+export function filesProtocolProblem(
+  policy: GateFilesPolicy | undefined,
+  upstream: { versions?: readonly string[]; versionNegotiation?: { mode?: unknown } },
+  era: "modern" | "legacy" | undefined,
+): string | undefined {
+  if (!policy || !(policy.allowDownloadHosts?.length || policy.allowUploadHosts?.length || policy.download || policy.upload)) return undefined;
+  const { versions, versionNegotiation } = upstream;
+  const modern = versionNegotiation ? (versionNegotiation.mode ?? "legacy") !== "legacy" : versions?.some((v) => v >= FIRST_REVISION) === true;
+  if (!modern) return `it speaks the 2025 protocol; if the server knows ${FIRST_REVISION}, set versions: ["${FIRST_REVISION}"] on it`;
+  return era === "legacy" ? "the server only speaks the 2025 protocol" : undefined;
+}
+
 const escapeRe = (s: string) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&");
 export function hostAllowed(host: string, globs: readonly string[] | undefined): boolean {
   if (!globs?.length) return false;

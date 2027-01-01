@@ -149,8 +149,10 @@ Uploads bypass the gate by design: the client sends bytes straight to a URL the 
 - The upload refusal is always on. The download stripping and
   argument limits apply only when `experimental.files` is configured, so an unconfigured gate behaves as before.
 - The gate declares nothing to upstreams by default, even with a policy; `upload` / `download` are separate opt-ins.
-- The extension needs protocol 2026-07-28. A `{ command }` or `{ url }` upstream speaks 2025 and gets no download targets, so
-  name the version: `{ transport: () => new StdioClientTransport({ command }), versions: ["2026-07-28"] }`.
+- The extension needs protocol 2026-07-28, and an upstream speaks 2025 by default: set `versions: ["2026-07-28"]` on it
+  (`{ command }`, `{ url }` and `{ transport }` all take it). If the policy names hosts or turns on `upload` or `download`, the gate
+  warns on stderr about each upstream whose protocol has no file targets.
+- `path` and `credentials: "include"` targets need an `{ url }` upstream: only there does the gate know the address and the credential.
 
 ## Other pieces
 

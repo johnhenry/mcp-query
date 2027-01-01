@@ -20,13 +20,14 @@ export function resolveHttpUpstream(upstream: GateUpstream): ConnectionConfig {
       "stdio upstreams ({ command }) need Node; in a browser pass a ConnectionConfig whose transport is a bridge, or an { url } upstream",
     );
   }
-  const { url, headers, getToken, auth } = upstream;
+  const { url, headers, getToken, auth, versions } = upstream;
   // `auth`: one token source per resolved upstream, shared by every (re)connection of it, so the
   // cache survives reconnects. A 401 drops the cached token so the retry fetches a fresh one.
   const source = auth ? tokenSourceFor(url, auth) : undefined;
   const token = source ? () => source.token() : getToken;
   const fixed = Object.entries(headers ?? {}).find(([k]) => k.toLowerCase() === "authorization")?.[1];
   return {
+    ...(versions ? { versions } : {}),
     // For file targets that point back at the upstream itself (files extension, only with `experimental.files`).
     experimental: {
       files: {

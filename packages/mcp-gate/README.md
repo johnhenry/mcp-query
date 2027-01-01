@@ -57,9 +57,12 @@ Wire it into an MCP host (e.g. Claude Desktop) in place of the raw upstream:
 
 Config is **code** — a `.ts`/`.js` module that default-exports a `GateConfig` — but both
 the *policy* and the *upstreams* can be fully declarative. An upstream is either the
-`.mcp.json` shape (`{ command, args?, env? }` for stdio, `{ url, headers? }` for
+`.mcp.json` shape (`{ command, args?, env?, versions? }` for stdio, `{ url, headers?, versions? }` for
 Streamable HTTP — the gate builds the transport) or a full mcp-query `ConnectionConfig`
 (`transport: () => Transport` factory) when you need custom transports or reconnect tuning.
+
+An upstream speaks the 2025 protocol unless you name others: `versions: ["2026-07-28"]` for that one only,
+`versions: ["2026-07-28", "2025-11-25"]` to try it and fall back.
 
 The config is **validated at load time**: unknown/typo'd keys, malformed upstreams, and
 wrong basic types make `createGate` throw with a message naming the bad key and the valid ones.
@@ -102,7 +105,7 @@ export default config;
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `upstreams` | `Record<string, GateUpstream>` | — | `{ command, args?, env? }` (stdio) \| `{ url, headers?, getToken? }` (Streamable HTTP) \| mcp-query `ConnectionConfig`; key = namespace. |
+| `upstreams` | `Record<string, GateUpstream>` | — | `{ command, args?, env?, versions? }` (stdio) \| `{ url, headers?, getToken?, auth?, versions? }` (Streamable HTTP) \| mcp-query `ConnectionConfig`; key = namespace. |
 | `policy` | `GatePolicyRules \| (req) => "allow"\|"deny"\|"approve"` | none (allow all) | Declarative rules (`allow`/`deny`/`approve`/`denyDestructive`) or a custom function. |
 | `approval` | `{ broker?, handler?, timeoutMs?, onTimeout?, discovery? }` | none | Decides `"approve"` verdicts — see [Human-in-the-loop approval](#human-in-the-loop-approval). Required with `policy.approve`. |
 | `redact` | `RedactRule[]` | none | `{ pattern: RegExp\|string, replacement?: string }`. |
