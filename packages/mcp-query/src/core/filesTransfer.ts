@@ -16,6 +16,7 @@ import {
   type ExperimentalFilesOptions,
   type FileDigest,
   type FileInput,
+  type FilesEndpoint,
   type FileValue,
   type UploadTarget,
 } from "./filesExt.js";
@@ -48,7 +49,9 @@ export interface ServerFilesCaps {
 
 export function serverFilesCaps(setting: unknown): ServerFilesCaps {
   if (setting === undefined || setting === null || typeof setting !== "object") return { advertised: false, upload: false, maxInlineBytes: 0 };
-  const s = setting as { upload?: unknown; maxInlineBytes?: unknown };
+  const s = setting as { upload?: unknown; maxInlineBytes?: unknown; revision?: unknown };
+  // A `revision` marks a breaking change of the extension this client does not know: do not use it with that server.
+  if (s.revision !== undefined && s.revision !== null) return { advertised: false, upload: false, maxInlineBytes: 0 };
   const max = typeof s.maxInlineBytes === "number" && s.maxInlineBytes > 0 ? s.maxInlineBytes : 0;
   return { advertised: true, upload: s.upload !== undefined && s.upload !== null && s.upload !== false, maxInlineBytes: max };
 }
@@ -111,6 +114,20 @@ export async function prepareFileArgs(
   const files: PreparedFile[] = [];
   let needsUpload = false;
   let seq = 0;
+  // Ids are unique within a call, the ones the caller chose included.
+  const ids = new Set<string>();
+  for (const k of touched) {
+    const v = args[k];
+    if (!isWireFileInput(v)) continue;
+    if (v.id === "" || v.id.length > 128 || ids.has(v.id)) throw new FilesUsageError(`parameter "${k}": a file's id must be 1 to 128 characters and unique within the call`);
+    ids.add(v.id);
+  }
+  const nextId = (): string => {
+    let id;
+    do id = `file-${++seq}`;
+    while (ids.has(id));
+    return id;
+  };
   for (const param of touched) {
     const { descriptor, requiresDigest } = params.get(param)!;
     const v = args[param];
@@ -123,7 +140,7 @@ export async function prepareFileArgs(
       wire = v;
       mimeType = v.mimeType;
       name = v.name;
-      bytes = v.data !== undefined ? Uint8Array.from(atob(v.data), (c) => c.charCodeAt(0)) : new Uint8Array(0);
+      bytes = typeof v.data === "string" ? Uint8Array.from(atob(v.data), (c) => c.charCodeAt(0)) : new Uint8Array(0);
     } else if (typeof Blob !== "undefined" && v instanceof Blob) {
       name = (v as File).name;
       mimeType = v.type || "application/octet-stream";
@@ -147,7 +164,7 @@ export async function prepareFileArgs(
       const { data: _inline, ...meta } = wire;
       out[param] = meta;
       const pf: PreparedFile = { param, input: meta, bytes };
-      if (wire.data !== undefined) {
+      if (typeof wire.data === "string" && size > 0) {
         inlineUsed += size;
         pf.inlineData = wire.data;
       } else if (size > 0) needsUpload = true;
@@ -155,7 +172,7 @@ export async function prepareFileArgs(
       continue;
     }
     const input: FileInput = {
-      id: `file-${++seq}`,
+      id: nextId(),
       ...(name ? { name } : {}),
       mimeType,
       size,
@@ -252,16 +269,27 @@ async function guardAddress(host: string, o: ExperimentalFilesOptions): Promise<
 }
 
 /** Validate a target, resolve its host if `resolveHost` is set, and return the vetted request description. */
-export async function vetTarget(raw: unknown, direction: "upload" | "download", o: ExperimentalFilesOptions): Promise<CheckedTarget> {
+export async function vetTarget(raw: unknown, direction: "upload" | "download", o: ExperimentalFilesOptions, endpoint?: FilesEndpoint): Promise<CheckedTarget> {
   const checked = checkTarget(raw, direction, {
     allowInsecureLocalhost: o.allowInsecureLocalhost,
     allowPrivateAddresses: o.allowPrivateAddresses,
-    credentialHosts: o.credentialHosts,
+    endpoint,
     allowedHosts: o.allowedHosts,
     now: (o.now ?? Date.now)(),
   });
-  await guardAddress(checked.url.hostname, o);
+  // A `path` target goes to the MCP address, which the host chose: no address check.
+  if (isRecordWithUrl(raw)) await guardAddress(checked.url.hostname, o);
   return checked;
+}
+
+const isRecordWithUrl = (raw: unknown): boolean => ((raw as { url?: unknown } | null)?.url ?? undefined) !== undefined;
+
+/** The target's headers, plus the MCP credential for an `include` target (and only there). Read now: tokens change. */
+async function requestHeaders(checked: CheckedTarget, endpoint: FilesEndpoint | undefined): Promise<Record<string, string>> {
+  if (checked.credentials !== "include") return { ...checked.headers };
+  const a = endpoint?.authorization;
+  const value = typeof a === "function" ? await a() : a;
+  return { ...checked.headers, ...(value ? { Authorization: value } : {}) };
 }
 
 function withTimeout(signal: AbortSignal | undefined, ms: number): AbortSignal {
@@ -271,7 +299,7 @@ function withTimeout(signal: AbortSignal | undefined, ms: number): AbortSignal {
 
 /**
  * Send one file to a vetted upload target. HTTPS PUT (or the target's method; multipart for `form`),
- * no redirects, `credentials: "omit"` unless the target is `include` on an allowlisted host. Resolves
+ * no redirects, no cookies, and the MCP `Authorization` credential only for an `include` target. Resolves
  * on a 2xx response; rejects otherwise (a 3xx, 401 and 403 included). Never sends more than the declared size.
  */
 export async function uploadFile(
@@ -280,11 +308,12 @@ export async function uploadFile(
   file: { name?: string; mimeType: string; size: number; bytes: Uint8Array },
   o: ExperimentalFilesOptions,
   signal?: AbortSignal,
+  endpoint?: FilesEndpoint,
 ): Promise<{ status: number }> {
   const host = checked.url.hostname;
   if (file.bytes.byteLength !== file.size) throw new FileTransferError(`refusing to upload to ${host}: ${file.bytes.byteLength} bytes held but ${file.size} declared`, host);
   const doFetch = o.fetch ?? globalThis.fetch;
-  const headers: Record<string, string> = { ...checked.headers };
+  const headers = await requestHeaders(checked, endpoint);
   let body: Uint8Array = file.bytes;
   if (raw.form) {
     const built = buildMultipart(raw.form, file);
@@ -298,7 +327,7 @@ export async function uploadFile(
       headers,
       body: body as never,
       redirect: "manual",
-      credentials: checked.credentials,
+      credentials: "omit",
       signal: withTimeout(signal, o.timeoutMs ?? 60_000),
     });
   } catch (err) {
@@ -323,13 +352,15 @@ export async function downloadFile(
   checked: CheckedTarget,
   o: ExperimentalFilesOptions,
   signal?: AbortSignal,
+  endpoint?: FilesEndpoint,
 ): Promise<{ bytes: Uint8Array; name?: string; mimeType: string }> {
   const host = checked.url.hostname;
   const doFetch = o.fetch ?? globalThis.fetch;
   const sig = withTimeout(signal, o.timeoutMs ?? 60_000);
+  const headers = await requestHeaders(checked, endpoint);
   let res: Response;
   try {
-    res = await doFetch(checked.url.href, { method: "GET", headers: checked.headers, redirect: "manual", credentials: checked.credentials, signal: sig });
+    res = await doFetch(checked.url.href, { method: "GET", headers, redirect: "manual", credentials: "omit", signal: sig });
   } catch (err) {
     if (signal?.aborted) throw err;
     throw new FileTransferError(`download from ${host} failed: ${err instanceof Error ? err.name : "error"}`, host);

@@ -855,7 +855,9 @@ export class MCPClient {
       const uploadRequest = this.files ? uploadRequestOf(result) : undefined;
       if (uploadRequest) {
         const requestState = await this.runUploadRound(server, uploadRequest, prepared, opts);
-        result = (await sdkCall({ requestState })) as unknown as R & { isError?: boolean };
+        result = (await sdkCall({ requestState }).catch((err) => {
+          throw this.afterUpload(err, server);
+        })) as unknown as R & { isError?: boolean };
         if (uploadRequestOf(result)) {
           throw new MCPError("protocol", "the server returned a second upload request in one logical call; refusing to upload again (experimental files extension)", server, undefined, { files: "second-upload-request" });
         }
@@ -910,9 +912,25 @@ export class MCPClient {
     }
   }
 
+  /**
+   * The error of a call that failed after its files were uploaded. Without an answer, or with -32602 (which a server
+   * also gives for a retry it has already processed), nobody knows whether the tool ran: say so. Never sent again here.
+   */
+  private afterUpload(err: unknown, server: string): MCPError {
+    const e = this.toError(err, server, "protocol");
+    const sdkCode = (e.data as { sdkCode?: unknown } | undefined)?.sdkCode;
+    const answered =
+      err instanceof ProtocolError ? err.code !== -32602
+      : err instanceof SdkError ? sdkCode === SdkErrorCode.NotConnected || e.kind === "protocol" // never sent, or an answer the SDK refused
+      : err instanceof MCPError || (err as Error | null)?.name === "UnauthorizedError";
+    if (answered) return e;
+    return new MCPError(e.kind, `${e.message} (the files were uploaded, but the outcome of the call is unknown: the tool may have run; check before calling it again)`, server, e.code, { files: "outcome-unknown", ...(typeof e.data === "object" ? e.data : {}) });
+  }
+
   /** Perform every upload an upload request asks for; returns the `requestState` to echo. */
   private async runUploadRound(server: string, request: UploadRequestShape, prepared: PreparedFiles | undefined, opts: { signal?: AbortSignal; context?: CallContext }): Promise<string> {
     const o = this.files!;
+    const endpoint = this.req(server).filesEndpoint;
     const fail = (message: string, reason: string, code?: number): never => {
       throw new MCPError("protocol", message, server, code, { files: reason });
     };
@@ -937,7 +955,7 @@ export class MCPClient {
     const vetted = [];
     for (const t of targets) {
       try {
-        vetted.push({ t, checked: await vetTarget(t, "upload", o), file: wanted.find((f) => f.input.id === t.fileId)! });
+        vetted.push({ t, checked: await vetTarget(t, "upload", o, endpoint), file: wanted.find((f) => f.input.id === t.fileId)! });
       } catch (err) {
         if (err instanceof FileTargetError) fail(err.message, `target-${err.reason}`);
         throw err;
@@ -959,7 +977,7 @@ export class MCPClient {
         if (checked.expiresAtMs !== undefined && checked.expiresAtMs <= (o.now ?? Date.now)()) {
           throw new FileTargetError("expired", "file target refused: it expired before the transfer started");
         }
-        return uploadFile(t, checked, { name: file.input.name, mimeType: file.input.mimeType, size: file.input.size, bytes: file.bytes }, o, opts.signal);
+        return uploadFile(t, checked, { name: file.input.name, mimeType: file.input.mimeType, size: file.input.size, bytes: file.bytes }, o, opts.signal, endpoint);
       }).catch((err) => {
         if (err instanceof MCPError) throw err;
         const code = (err as { code?: number } | null)?.code;
@@ -978,10 +996,10 @@ export class MCPClient {
   async fetchDownload(server: string, target: DownloadTarget, opts: { signal?: AbortSignal; context?: CallContext } = {}): Promise<{ bytes: Uint8Array; name?: string; mimeType: string }> {
     const o = this.files;
     if (!o) throw new MCPError("protocol", "fetchDownload needs experimental.files to be enabled", server);
-    this.req(server);
+    const endpoint = this.req(server).filesEndpoint;
     let checked;
     try {
-      checked = await vetTarget(target, "download", o);
+      checked = await vetTarget(target, "download", o, endpoint);
     } catch (err) {
       if (err instanceof FileTargetError) throw new MCPError("protocol", err.message, server, undefined, { files: `target-${err.reason}` });
       throw err;
@@ -989,7 +1007,7 @@ export class MCPClient {
     const host = checked.url.hostname;
     const info = auditFilesFor("download", { name: target.name, mimeType: target.mimeType, size: target.size, digest: target.digest }, host);
     const op: Operation = { kind: "extension", peer: server, target: host, method: "files/download", args: { name: target.name, mimeType: target.mimeType, size: target.size, digest: info.digest, host }, context: opts.context, state: { files: info } };
-    return this.run(op, () => downloadFile(target, checked, o, opts.signal)).catch((err) => {
+    return this.run(op, () => downloadFile(target, checked, o, opts.signal, endpoint)).catch((err) => {
       if (err instanceof MCPError) throw err;
       throw new MCPError(opts.signal?.aborted ? "cancelled" : "transport", err instanceof Error ? err.message : String(err), server, (err as { code?: number } | null)?.code, { files: "download-failed" });
     }) as Promise<{ bytes: Uint8Array; name?: string; mimeType: string }>;

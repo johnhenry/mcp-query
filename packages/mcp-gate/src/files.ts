@@ -52,15 +52,18 @@ function acceptAllows(accept: readonly string[], mime: string): boolean {
   });
 }
 
-const hostOf = (target: unknown): string => {
-  const url = (target as { url?: unknown } | null)?.url;
-  if (typeof url !== "string") return "(no-url)";
+/** The host a target sends to; a `path` target goes to the upstream's own (`mcpHost`). A name in parentheses is no host: never allowed. */
+const hostOf = (target: unknown, mcpHost?: string): string => {
+  const { url, path } = (target ?? {}) as { url?: unknown; path?: unknown };
+  if (typeof url !== "string") return typeof path === "string" && mcpHost ? mcpHost.toLowerCase() : "(no-url)";
   try {
     return new URL(url).hostname.toLowerCase();
   } catch {
     return "(unparseable)";
   }
 };
+
+const known = (host: string, globs: readonly string[] | undefined): boolean => !host.startsWith("(") && hostAllowed(host, globs);
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
@@ -87,12 +90,13 @@ function fileParams(def: Operation["def"]): string[] {
 }
 
 /** Judge one tool result: refuse an upload round, strip or refuse download targets. Returns the result to pass on. */
-function judgeResult(op: Operation, result: Record<string, unknown>, policy: GateFilesPolicy | undefined): Record<string, unknown> {
+function judgeResult(op: Operation, result: Record<string, unknown>, policy: GateFilesPolicy | undefined, mcpHost: string | undefined): Record<string, unknown> {
+  const host = (t: unknown) => hostOf(t, mcpHost);
   // An upload round that reached the gate unhandled: deny by default, name the hosts, never the URLs.
   const round = uploadRound(result);
   if (round) {
-    const hosts = [...new Set(round.uploads.map(hostOf))];
-    const blocked = hosts.filter((h) => !hostAllowed(h, policy?.allowUploadHosts));
+    const hosts = [...new Set(round.uploads.map(host))];
+    const blocked = hosts.filter((h) => !known(h, policy?.allowUploadHosts));
     op.state.files = { phase: "upload", hosts, action: "refused" };
     if (blocked.length > 0 || hosts.length === 0) {
       throw new AuthorizationError(
@@ -111,9 +115,9 @@ function judgeResult(op: Operation, result: Record<string, unknown>, policy: Gat
     const ext = meta && isRecord(meta[FILES_EXT]) ? (meta[FILES_EXT] as Record<string, unknown>) : undefined;
     const downloads = Array.isArray(ext?.downloads) ? (ext!.downloads as unknown[]) : undefined;
     if (meta && ext && downloads) {
-      const kept = downloads.filter((d) => hostAllowed(hostOf(d), policy.allowDownloadHosts));
+      const kept = downloads.filter((d) => known(host(d), policy.allowDownloadHosts));
       if (kept.length < downloads.length) {
-        const dropped = [...new Set(downloads.filter((d) => !kept.includes(d)).map(hostOf))];
+        const dropped = [...new Set(downloads.filter((d) => !kept.includes(d)).map(host))];
         op.state.files = { phase: "download", hosts: dropped, action: policy.downloads === "refuse" ? "refused" : "stripped" };
         if (policy.downloads === "refuse") {
           throw new AuthorizationError(`result refused: download host(s) ${dropped.join(", ")} not on the gate's allowDownloadHosts`);
@@ -137,10 +141,12 @@ function judgeResult(op: Operation, result: Record<string, unknown>, policy: Gat
  * The interceptor. Always installed by the gate (so an upstream upload round, in the old `upload_required`
  * shape or the current `input_required` + `_meta` one, is refused by default); the
  * download and argument limits apply only when `experimental.files` is configured, so a gate without it
- * behaves exactly as before.
+ * behaves exactly as before. `mcpHostOf` names the host of an upstream's MCP address, which a target given as
+ * a `path` goes to; without it such a download target counts as not allowed.
  */
-export function filesGuard(policy: GateFilesPolicy | undefined): RequestInterceptor {
+export function filesGuard(policy: GateFilesPolicy | undefined, mcpHostOf?: (server: string) => string | undefined): RequestInterceptor {
   return async (op, next) => {
+    const judge = (result: Record<string, unknown>) => judgeResult(op, result, policy, mcpHostOf?.(op.peer));
     // The client's own upload / download step, as a separate operation: judge the host before any bytes move.
     if (op.kind === "extension" && (op.method === "files/upload" || op.method === "files/download")) {
       const upload = op.method === "files/upload";
@@ -155,9 +161,9 @@ export function filesGuard(policy: GateFilesPolicy | undefined): RequestIntercep
     if (op.kind === "task") {
       const answer = await next(op);
       if (!isRecord(answer)) return answer;
-      const task = judgeResult(op, answer, policy);
+      const task = judge(answer);
       if (!isRecord(task.result)) return task;
-      const inner = judgeResult(op, task.result, policy);
+      const inner = judge(task.result);
       return inner === task.result ? task : { ...task, result: inner };
     }
     if (op.kind !== "call" && op.kind !== "query") return next(op);
@@ -177,6 +183,6 @@ export function filesGuard(policy: GateFilesPolicy | undefined): RequestIntercep
     }
 
     const result = await next(op);
-    return isRecord(result) ? judgeResult(op, result, policy) : result;
+    return isRecord(result) ? judge(result) : result;
   };
 }

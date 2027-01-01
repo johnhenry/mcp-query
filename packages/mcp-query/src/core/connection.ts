@@ -16,7 +16,8 @@ import { cardProtocolVersions, type CardPreflightOptions } from "../discovery/pr
 import type { MCPCache } from "./cache.js";
 import { clientCapabilities, installHandlers } from "./handlers.js";
 import { instrumentTransport, type TrafficEvent } from "./instrument.js";
-import { carryUploadRequests, withoutUploadRequest } from "./uploadRequests.js";
+import type { FilesEndpoint } from "./filesExt.js";
+import { carryUploadRequests, redactFiles, withoutUploadRequest } from "./uploadRequests.js";
 import { listKeyFor } from "./keys.js";
 import { ListenManager } from "./listen.js";
 import type { SessionStore } from "./sessionStore.js";
@@ -86,6 +87,11 @@ export interface ConnectionConfig {
    * `allowInsecureLocalhost`; in a browser the card host must allow CORS).
    */
   cardPreflight?: CardPreflightOptions;
+  /**
+   * EXPERIMENTAL, may change in any release. `files`: the address and credential of this connection, for file targets
+   * that name a `path` or ask for the MCP credential (see `FilesEndpoint` and docs/files-extension.md).
+   */
+  experimental?: { files?: FilesEndpoint };
   /** Multi-round-trip auto-fulfilment knobs (maxRounds etc.); default SDK behavior. */
   inputRequired?: InputRequiredOptions;
   /**
@@ -353,11 +359,22 @@ export class ServerConnection {
     return this.client;
   }
 
+  /** EXPERIMENTAL: what the files extension may know about this connection's address; undefined on stdio, which has none. */
+  get filesEndpoint(): FilesEndpoint | undefined {
+    return this.isStdio() ? undefined : this.cfg.experimental?.files;
+  }
+
+  /** Structural stdio check, mirrors the SDK's own detectProbeTransportKind. */
+  private isStdio(): boolean {
+    const t = this.rawTransport as unknown as object | undefined;
+    return !!t && "stderr" in t && "pid" in t;
+  }
+
   /** Build the transport, instrumented for the message log when a tap is present. */
   private makeTransport(ctx?: TransportContext): Transport {
     const t = this.cfg.transport(ctx);
     this.rawTransport = t; // the instrumented wrapper doesn't forward `sessionId`
-    const tapped = this.deps.onMessage ? instrumentTransport(t, (ev) => this.deps.onMessage!(this.name, ev)) : t;
+    const tapped = this.deps.onMessage ? instrumentTransport(t, (ev) => this.deps.onMessage!(this.name, this.deps.carryUploadRequests ? { ...ev, message: redactFiles(ev.message) } : ev)) : t;
     return this.deps.carryUploadRequests ? carryUploadRequests(tapped) : tapped;
   }
 
@@ -375,8 +392,7 @@ export class ServerConnection {
   private emitSyntheticProbeMarker(): void {
     if (!this.deps.onMessage) return;
     if (resolveNegotiation(this.negotiationConfig(), this.deps).versionNegotiation.mode !== "auto") return;
-    const t = this.rawTransport as unknown as Record<string, unknown> | undefined;
-    if (!t || !("stderr" in t) || !("pid" in t)) return; // structural stdio check, mirrors the SDK's own detectProbeTransportKind
+    if (!this.isStdio()) return;
     this.deps.onMessage(this.name, { dir: "out", message: { method: "server/discover" }, synthetic: true });
   }
 

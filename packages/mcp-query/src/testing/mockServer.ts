@@ -509,7 +509,7 @@ export class MockMCPServer {
     this.fileRetries.push(state);
     const round = this.fileRounds.get(state)!;
     if (round.args !== JSON.stringify(args)) return err("arguments changed since the upload request");
-    if (f.repeatUploadRequest || f.repeatUploadRequired) {
+    if (f.repeatUploadRequest) {
       const result = { resultType: "input_required", requestState: `${state}-again`, _meta: { [FILES_EXT]: { uploads: [] } } };
       this.uploadRequests.push(result);
       this.fileRounds.set(`${state}-again`, round);

@@ -85,7 +85,11 @@ export async function buildGateClient(config: GateConfig, resolve: (u: GateUpstr
   interceptors.push(urlElicitationPolicy(config.urlElicitation));
   // EXPERIMENTAL files extension: deny upload rounds not on the host allowlist, police download URLs and file
   // arguments (the latter two only when `experimental.files` is set). Outside redact so the hosts judged are the hosts used.
-  interceptors.push(filesGuard(config.experimental?.files));
+  const mcpHostOf = (server: string): string | undefined => {
+    const at = client.connection(server)?.filesEndpoint?.mcpAddress;
+    return at !== undefined && URL.canParse(String(at)) ? new URL(at).hostname : undefined;
+  };
+  interceptors.push(filesGuard(config.experimental?.files, mcpHostOf));
   // Outside the breaker and the concurrency cap: waiting for a turn holds no slot, and a refusal is not an upstream failure.
   const events = config.rateLimit?.eventsPerMinute ? eventRateLimit(config.rateLimit.eventsPerMinute) : undefined;
   if (events) interceptors.push(events.interceptor);
@@ -117,7 +121,7 @@ export async function buildGateClient(config: GateConfig, resolve: (u: GateUpstr
   const relay = forwardsAnything(config.interactions)
     ? new InteractionRelay({ forwards: (s) => interactionModeFor(config.interactions, s) === "forward", timeoutMs: config.interactionTimeoutMs })
     : undefined;
-  const client = new MCPClient({
+  const client: MCPClient = new MCPClient({
     ...(relay ? { interactions: relay } : {}),
     // Declarative `{command}`/`{url}` specs get their transport factory built here.
     servers: Object.fromEntries(Object.entries(config.upstreams).map(([name, up]) => [name, resolve(up)])),
