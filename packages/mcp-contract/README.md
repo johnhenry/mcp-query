@@ -157,6 +157,11 @@ are the fixed loopback callbacks on port 8976, so CIMD login binds that port (an
 an ephemeral port if it is busy). Override the URL with `MCPQ_CLIENT_METADATA_URL` or
 `--client-metadata-url <https-url>`; `off` disables CIMD.
 
+> **CIMD login is tested only against mock servers,** not yet against a real authorization server. A server may
+> restrict `redirect_uris` and refuse the localhost redirects; then log in with `--client-metadata-url off`, if it
+> offers DCR. If you have an account on a server that supports CIMD, run `mcp-contract auth --url <mcp-url>` and
+> report what happens.
+
 | Flag | Effect |
 | --- | --- |
 | `--client-metadata-url <url\|off>` | use another CIMD, or disable CIMD (DCR only) |
