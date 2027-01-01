@@ -299,6 +299,90 @@ describe("callbacks and unsubscribe", () => {
   });
 });
 
+describe("opened during a reconnect", () => {
+  /** A connection that is down until `up()`: every reconnect attempt before that fails. */
+  async function dropped(maxRetries = 1000) {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {}); // one line per failed attempt
+    closers.push(() => warn.mockRestore());
+    const server = new MockMCPServer({ events: { types: [type()], nextPollMs: 0 } });
+    let down = false;
+    const transport = (...a: unknown[]) => {
+      if (down) throw new Error("connection refused");
+      return (server.transport as (...a: unknown[]) => ReturnType<typeof server.transport>)(...a);
+    };
+    const client = new MCPClient({
+      servers: { s: { transport: transport as typeof server.transport, versions: [V], maxRetries, retryDelay: () => 10 } },
+      ...(hasSdk ? { eventsSdk } : {}),
+    });
+    closers.push(() => server.close(), () => client.close());
+    await client.connect();
+    const open = (o: EventsOpts = {}) => {
+      const sub = client.events("s", "e", {}, { pollFloorMs: 0, retry: { baseMs: 10, maxMs: 40 }, ...o });
+      closers.push(() => sub.close());
+      return sub;
+    };
+    down = true;
+    await client.connection("s")!.sdk.close();
+    expect(client.serverState("s")).toBe("reconnecting");
+    return { client, src: server.events!, open, up: () => (down = false) };
+  }
+
+  for (const mode of ["poll", ...(hasSdk ? ["stream"] : [])] as Array<"poll" | "stream">) {
+    it(`${mode}: waits for the connection, then resumes from its cursor`, async () => {
+      const { src, open, up } = await dropped();
+      for (const n of [1, 2]) src.emit("e", { n });
+      const statuses = new Set<string>();
+      const early = open({ mode, cursor: "c0" }); // the old, closed SDK client is still in place
+      early.subscribe(() => statuses.add(early.getSnapshot().status));
+      await tick(60);
+      const late = open({ mode, cursor: "c1" }); // after failed attempts: a new client that is not connected
+      await tick(60);
+      expect([early, late].map((s) => s.getSnapshot())).toMatchObject([
+        { status: "reconnecting", cursor: "c0", error: { kind: "transport" } },
+        { status: "reconnecting", cursor: "c1", error: { kind: "transport" } },
+      ]);
+      up();
+      await until(() => early.getSnapshot().delivered === 2 && late.getSnapshot().delivered === 1, "the events");
+      expect([ns(early), ns(late)]).toEqual([[1, 2], [2]]);
+      expect(early.getSnapshot()).toMatchObject({ status: "live", gaps: [], error: undefined });
+      expect(statuses).toEqual(new Set(["reconnecting", "live"]));
+    });
+  }
+
+  it("a connection that drops while the event type is being looked up is waited for as well", async () => {
+    const { client, src, open, up } = await dropped();
+    up();
+    await until(() => client.serverState("s") !== "reconnecting", "the first reconnect");
+    src.emit("e", { n: 1 });
+    const sub = open({ cursor: "c0" });
+    await client.connection("s")!.sdk.close();
+    await until(() => sub.getSnapshot().delivered === 1, "the event");
+    expect(ns(sub)).toEqual([1]);
+  });
+
+  it("close() ends the wait; an answer after the reconnect is still final", async () => {
+    const { client, open, up } = await dropped();
+    const closed = open();
+    const unknown = client.events("s", "nope", {}, { retry: { baseMs: 10, maxMs: 40 } });
+    closers.push(() => unknown.close());
+    await until(() => closed.getSnapshot().status === "reconnecting", "the wait");
+    closed.close();
+    await closed.done;
+    expect(closed.getSnapshot().status).toBe("closed");
+    up();
+    await unknown.done;
+    expect(unknown.getSnapshot()).toMatchObject({ status: "error", error: { code: -32023 } });
+  });
+
+  it("ends when the connection gives up", async () => {
+    const { client, open } = await dropped(3);
+    const sub = open();
+    await sub.done;
+    expect(client.serverState("s")).toBe("failed");
+    expect(sub.getSnapshot().status).toBe("error");
+  });
+});
+
 describe.skipIf(!hasSdk)("push", () => {
   it("heartbeats move the cursor of a quiet stream, so a saved one does not go stale", async () => {
     const { server, src, open } = await setup();
